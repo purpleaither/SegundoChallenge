@@ -2,6 +2,7 @@
 
 import re
 import sys
+import time
 import unicodedata
 from pathlib import Path
 from typing import Optional
@@ -9,13 +10,17 @@ from typing import Optional
 import chromadb
 
 PASTA_ATUAL = Path(__file__).resolve().parent
+PASTA_RAIZ = PASTA_ATUAL.parent
+if str(PASTA_RAIZ) not in sys.path:
+    sys.path.insert(0, str(PASTA_RAIZ))
 if str(PASTA_ATUAL) not in sys.path:
     sys.path.insert(0, str(PASTA_ATUAL))
 
-PASTA_RAIZ = PASTA_ATUAL.parent
 PASTA_DADOS_RAG = PASTA_RAIZ / "Dados-RAG"
 if str(PASTA_DADOS_RAG) not in sys.path:
     sys.path.insert(0, str(PASTA_DADOS_RAG))
+
+from observabilidade import get_current_node, get_metrics_collector, log_event
 
 if __package__:
     from .schemas import CategoriaEncaminhamentoAjuda
@@ -80,15 +85,31 @@ def _abrir_colecao_local():
     return _COLECAO_FALLBACK
 
 
+def _emitir_metrica_rag(metrica: dict) -> None:
+    log_event(
+        "performance",
+        "rag_retrieval",
+        component="sistema_multiagente.rag",
+        **metrica,
+    )
+    collector = get_metrics_collector()
+    if collector is not None:
+        collector.record_rag_search(metrica)
+
+
 def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
     """Consulta KnowledgeBase (bge-m3/Ollama) se disponível; caso contrário, usa o ChromaDB local."""
     mapa = _mapa_programas()
+    node_atual = get_current_node() or "retriever"
+    inicio_total = time.perf_counter()
+    fallback_reason: str | None = None
 
     if VECTOR_DB_PATH.exists():
         kb = None
         try:
             kb = KnowledgeBase(path=VECTOR_DB_PATH)
             resultados_kb = kb.search(pergunta, limit=k)
+            kb_metrics = getattr(kb, "_last_search_metrics", None) or {}
             if resultados_kb:
                 saida = []
                 for item in resultados_kb:
@@ -109,20 +130,80 @@ def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
                             },
                         }
                     )
+                sims = [item["similaridade"] for item in saida]
+                _emitir_metrica_rag(
+                    {
+                        "node": node_atual,
+                        "engine": "ollama_bge_m3",
+                        "fallback_triggered": False,
+                        "fallback_reason": None,
+                        "query_expanded": bool(kb_metrics.get("query_expanded", False)),
+                        "top_k": k,
+                        "similarity_threshold": kb_metrics.get("similarity_threshold"),
+                        "total_ms": round((time.perf_counter() - inicio_total) * 1000.0, 2),
+                        "embedding_ms": kb_metrics.get("embedding_ms", 0.0),
+                        "chromadb_query_ms": kb_metrics.get("chromadb_query_ms", 0.0),
+                        "raw_chunks_count": kb_metrics.get("raw_chunks_count", len(saida)),
+                        "filtered_chunks_count": kb_metrics.get("filtered_chunks_count", len(saida)),
+                        "programs_returned_count": len({item["meta"]["arquivo"] for item in saida}),
+                        "similarity_min": round(min(sims), 4) if sims else None,
+                        "similarity_avg": round(sum(sims) / len(sims), 4) if sims else None,
+                        "similarity_max": round(max(sims), 4) if sims else None,
+                        "zero_hit": False,
+                    }
+                )
                 return saida
+            fallback_reason = "empty_primary_result"
         except ModelUnavailableError:
-            pass
+            fallback_reason = "ollama_unavailable"
         finally:
             if kb is not None:
                 kb.close()
+    else:
+        fallback_reason = "index_missing"
+
+    log_event(
+        "application",
+        "rag_engine_fallback",
+        component="sistema_multiagente.rag",
+        level="WARNING",
+        node=node_atual,
+        engine="chromadb_local_fallback",
+        fallback_reason=fallback_reason,
+    )
 
     col = _abrir_colecao_local()
     total = col.count()
     if total == 0:
+        _emitir_metrica_rag(
+            {
+                "node": node_atual,
+                "engine": "chromadb_local_fallback",
+                "fallback_triggered": True,
+                "fallback_reason": fallback_reason,
+                "query_expanded": False,
+                "top_k": k,
+                "similarity_threshold": LIMIAR_SIMILARIDADE,
+                "total_ms": round((time.perf_counter() - inicio_total) * 1000.0, 2),
+                "embedding_ms": 0.0,
+                "chromadb_query_ms": 0.0,
+                "raw_chunks_count": 0,
+                "filtered_chunks_count": 0,
+                "programs_returned_count": 0,
+                "similarity_min": None,
+                "similarity_avg": None,
+                "similarity_max": None,
+                "zero_hit": True,
+            }
+        )
         return []
 
     consulta_expandida = expand_question(pergunta)
+    query_expanded = consulta_expandida != pergunta
+    inicio_chroma = time.perf_counter()
     r = col.query(query_texts=[consulta_expandida], n_results=min(total, max(k, 4)))
+    chromadb_query_ms = round((time.perf_counter() - inicio_chroma) * 1000.0, 2)
+
     saida_local = []
     for doc, meta, dist in zip(r["documents"][0], r["metadatas"][0], r["distances"][0]):
         pid = meta.get("program_id", "")
@@ -142,6 +223,30 @@ def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
                 },
             }
         )
+    acima_limiar = [item for item in saida_local if item["similaridade"] >= LIMIAR_SIMILARIDADE]
+    sims = [item["similaridade"] for item in acima_limiar]
+    progs_unicos = {item["meta"]["arquivo"] for item in acima_limiar}
+    _emitir_metrica_rag(
+        {
+            "node": node_atual,
+            "engine": "chromadb_local_fallback",
+            "fallback_triggered": True,
+            "fallback_reason": fallback_reason,
+            "query_expanded": query_expanded,
+            "top_k": k,
+            "similarity_threshold": LIMIAR_SIMILARIDADE,
+            "total_ms": round((time.perf_counter() - inicio_total) * 1000.0, 2),
+            "embedding_ms": 0.0,
+            "chromadb_query_ms": chromadb_query_ms,
+            "raw_chunks_count": len(saida_local),
+            "filtered_chunks_count": len(acima_limiar),
+            "programs_returned_count": len(progs_unicos),
+            "similarity_min": round(min(sims), 4) if sims else None,
+            "similarity_avg": round(sum(sims) / len(sims), 4) if sims else None,
+            "similarity_max": round(max(sims), 4) if sims else None,
+            "zero_hit": len(progs_unicos) == 0,
+        }
+    )
     return saida_local
 
 

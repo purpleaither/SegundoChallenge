@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
+import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +15,33 @@ from urllib.request import Request, urlopen
 
 
 RAG_ROOT = Path(__file__).resolve().parent
+_PROJECT_ROOT = RAG_ROOT.parents[1]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.append(str(_PROJECT_ROOT))
+
+try:
+    from observabilidade import (
+        get_current_node as _obs_get_current_node,
+        get_metrics_collector as _obs_get_metrics_collector,
+        log_event as _obs_log_event,
+        sanitizar_mensagem_erro as _obs_sanitizar_erro,
+        sanitizar_url_host as _obs_sanitizar_host,
+    )
+except ImportError:  # pragma: no cover - fallback caso Dados-RAG rode isolado fora do monorepo
+    def _obs_get_current_node() -> str | None:
+        return None
+
+    def _obs_get_metrics_collector() -> Any:
+        return None
+
+    def _obs_log_event(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def _obs_sanitizar_erro(exc: BaseException, limite: int = 200) -> str:
+        return f"{type(exc).__name__}: {exc}"[:limite]
+
+    def _obs_sanitizar_host(url: str | None) -> str | None:
+        return None
 LOCAL_APP_DATA = os.environ.get("LOCALAPPDATA")
 DEFAULT_VECTOR_DB_PATH = (
     Path(LOCAL_APP_DATA) / "AssistenteVirtualDF" / "vetor-v3"
@@ -136,16 +165,88 @@ def request_ollama(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    model_name = payload.get("model") if isinstance(payload.get("model"), str) else OLLAMA_EMBEDDING_MODEL
+    batch_input = payload.get("input")
+    batch_size = len(batch_input) if isinstance(batch_input, list) else (1 if isinstance(batch_input, str) else None)
+    start = time.perf_counter()
     try:
         with urlopen(request, timeout=120) as response:
+            http_status = getattr(response, "status", 200)
             result = json.loads(response.read().decode("utf-8"))
     except (OSError, URLError, TimeoutError, json.JSONDecodeError) as exc:
+        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        _obs_log_event(
+            "access",
+            "outbound_api_call",
+            component="Dados-RAG.RAG.rag",
+            level="WARNING",
+            direction="outbound",
+            api_kind="embedding",
+            provider="ollama_embed",
+            endpoint_logical=f"ollama:{endpoint}",
+            target_host=_obs_sanitizar_host(OLLAMA_URL),
+            model=model_name,
+            tier="embedding",
+            agent=_obs_get_current_node() or "rag_embed",
+            node=_obs_get_current_node() or "rag_embed",
+            call_mode="embed",
+            attempt=1,
+            max_attempts=1,
+            latency_ms=latency_ms,
+            http_status=None,
+            success=False,
+            error_category="rag_unavailable",
+            error_message=_obs_sanitizar_erro(exc),
+            batch_size=batch_size,
+            token_source="unavailable",
+        )
+        _obs_log_event(
+            "error",
+            "outbound_api_error",
+            component="Dados-RAG.RAG.rag",
+            level="ERROR",
+            provider="ollama_embed",
+            model=model_name,
+            node=_obs_get_current_node() or "rag_embed",
+            error_type=type(exc).__name__,
+            error_category="rag_unavailable",
+            message_sanitized=_obs_sanitizar_erro(exc),
+        )
         raise ModelUnavailableError(
             "Não foi possível acessar o Ollama para gerar embeddings. Inicie o serviço "
             "local e confira o modelo de embeddings configurado."
         ) from exc
     if not isinstance(result, dict):
         raise ModelUnavailableError("O Ollama retornou embeddings em formato inválido.")
+    latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+    prompt_tokens = result.get("prompt_eval_count")
+    inp_tokens = prompt_tokens if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool) else None
+    _obs_log_event(
+        "access",
+        "outbound_api_call",
+        component="Dados-RAG.RAG.rag",
+        level="INFO",
+        direction="outbound",
+        api_kind="embedding",
+        provider="ollama_embed",
+        endpoint_logical=f"ollama:{endpoint}",
+        target_host=_obs_sanitizar_host(OLLAMA_URL),
+        model=model_name,
+        tier="embedding",
+        agent=_obs_get_current_node() or "rag_embed",
+        node=_obs_get_current_node() or "rag_embed",
+        call_mode="embed",
+        attempt=1,
+        max_attempts=1,
+        latency_ms=latency_ms,
+        http_status=http_status if isinstance(http_status, int) else 200,
+        success=True,
+        input_tokens=inp_tokens,
+        output_tokens=None,
+        total_tokens=inp_tokens,
+        token_source="ollama_eval_count" if inp_tokens is not None else "unavailable",
+        batch_size=batch_size,
+    )
     return result
 
 
@@ -258,10 +359,17 @@ class KnowledgeBase:
         )
 
     def search(self, question: str, limit: int = 4) -> list[dict[str, Any]]:
+        total_start = time.perf_counter()
         collection_count = self._collection.count()
         if not collection_count or limit <= 0:
             return []
-        query_embeddings = embed_texts([expand_question(question)])
+        expanded_question = expand_question(question)
+        query_expanded = expanded_question != question
+        embed_start = time.perf_counter()
+        query_embeddings = embed_texts([expanded_question])
+        embedding_ms = round((time.perf_counter() - embed_start) * 1000.0, 2)
+
+        chroma_start = time.perf_counter()
         result = self._collection.query(
             query_embeddings=query_embeddings,
             n_results=min(collection_count, limit * 8),
@@ -273,9 +381,13 @@ class KnowledgeBase:
             },
             include=["documents", "metadatas", "distances"],
         )
+        chromadb_query_ms = round((time.perf_counter() - chroma_start) * 1000.0, 2)
+
         documents = result.get("documents") or [[]]
         metadatas = result.get("metadatas") or [[]]
         distances = result.get("distances") or [[]]
+        raw_chunks_count = len(documents[0]) if documents else 0
+        filtered_chunks_count = 0
         matches_by_program: dict[str, dict[str, Any]] = {}
         for text, metadata, distance in zip(documents[0], metadatas[0], distances[0]):
             if not isinstance(text, str) or not isinstance(metadata, dict):
@@ -283,6 +395,7 @@ class KnowledgeBase:
             similarity = 1 - float(distance)
             if similarity < RAG_MIN_SIMILARITY:
                 continue
+            filtered_chunks_count += 1
             program_id = metadata.get("program_id") or metadata.get("title", text)
             matches_by_program.setdefault(
                 program_id,
@@ -311,4 +424,35 @@ class KnowledgeBase:
                     "similarity": similarity,
                 },
             )
-        return list(matches_by_program.values())[:limit]
+        results = list(matches_by_program.values())[:limit]
+        total_ms = round((time.perf_counter() - total_start) * 1000.0, 2)
+        sims = [float(item["similarity"]) for item in results]
+        rag_metric = {
+            "node": _obs_get_current_node() or "knowledge_base",
+            "engine": "ollama_bge_m3",
+            "fallback_triggered": False,
+            "fallback_reason": None,
+            "query_expanded": query_expanded,
+            "top_k": limit,
+            "similarity_threshold": RAG_MIN_SIMILARITY,
+            "total_ms": total_ms,
+            "embedding_ms": embedding_ms,
+            "chromadb_query_ms": chromadb_query_ms,
+            "raw_chunks_count": raw_chunks_count,
+            "filtered_chunks_count": filtered_chunks_count,
+            "programs_returned_count": len(results),
+            "similarity_min": round(min(sims), 4) if sims else None,
+            "similarity_avg": round(sum(sims) / len(sims), 4) if sims else None,
+            "similarity_max": round(max(sims), 4) if sims else None,
+            "zero_hit": len(results) == 0,
+        }
+        self._last_search_metrics = rag_metric
+        # Quando chamado diretamente fora do multiagente (ex.: /api/assistant ou /api/chat), emite evento RAG.
+        if _obs_get_metrics_collector() is None:
+            _obs_log_event(
+                "performance",
+                "rag_retrieval",
+                component="Dados-RAG.RAG.rag",
+                **rag_metric,
+            )
+        return results
