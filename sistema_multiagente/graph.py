@@ -2,15 +2,28 @@
 
 from pathlib import Path
 import sys
+import time
 
 from dotenv import load_dotenv
 
 PASTA_ATUAL = Path(__file__).resolve().parent
+PASTA_RAIZ = PASTA_ATUAL.parent
+if str(PASTA_RAIZ) not in sys.path:
+    sys.path.insert(0, str(PASTA_RAIZ))
 if str(PASTA_ATUAL) not in sys.path:
     sys.path.insert(0, str(PASTA_ATUAL))
 load_dotenv(PASTA_ATUAL / ".env")
 
 from langgraph.graph import END, START, StateGraph
+from observabilidade import (
+    correlation_scope,
+    get_metrics_collector,
+    log_event,
+    node_scope,
+    sanitizar_mensagem_erro,
+    sanitizar_traceback,
+    should_include_stacktrace,
+)
 
 if __package__:
     from .agents import (
@@ -137,24 +150,100 @@ def rotear_pos_rewoo_solver(state: EstadoSistema) -> str:
     return "consolidar_encaminhamento_ajuda"
 
 
+def _extrair_modelo_no(nome_no: str, state: EstadoSistema, update: dict, rag_antes: int, collector) -> str | None:
+    if nome_no in ("retriever", "rewoo_worker") and collector is not None:
+        novas_buscas = collector.rag_searches[rag_antes:]
+        if novas_buscas:
+            motores = {b.get("engine") for b in novas_buscas if b.get("engine")}
+            if motores == {"ollama_bge_m3"}:
+                return "ollama_bge_m3"
+            if motores == {"chromadb_local_fallback"}:
+                return "chromadb_local_fallback"
+            if len(motores) > 1:
+                return "misto_bge_m3_e_local"
+    modelos_antes = state.get("modelos_utilizados") or {}
+    modelos_depois = update.get("modelos_utilizados")
+    if isinstance(modelos_depois, dict):
+        if nome_no in modelos_depois and modelos_depois.get(nome_no) != modelos_antes.get(nome_no):
+            return str(modelos_depois[nome_no])
+        novas_chaves = [k for k in modelos_depois if k not in modelos_antes]
+        if novas_chaves:
+            return str(modelos_depois[novas_chaves[-1]])
+        if nome_no in modelos_depois:
+            return str(modelos_depois[nome_no])
+    if nome_no == "consolidar_encaminhamento_ajuda":
+        return "deterministico"
+    return None
+
+
+def _instrumentar_no(nome_no: str, fn):
+    """Envolve cada nó do grafo para medir latência, propagar `current_node` e capturar falhas."""
+
+    def _wrapper(state: EstadoSistema) -> dict:
+        collector = get_metrics_collector()
+        rag_antes = len(collector.rag_searches) if collector is not None else 0
+        inicio = time.perf_counter()
+        with node_scope(nome_no):
+            try:
+                update = fn(state) or {}
+            except Exception as erro:
+                duracao_ms = (time.perf_counter() - inicio) * 1000.0
+                if collector is not None:
+                    collector.record_node(node=nome_no, duration_ms=duracao_ms, model=None, status="error")
+                tb = sanitizar_traceback(erro) if should_include_stacktrace() else None
+                log_event(
+                    "error",
+                    "pipeline_node_error",
+                    component="sistema_multiagente.graph",
+                    level="ERROR",
+                    node=nome_no,
+                    error_type=type(erro).__name__,
+                    error_category="unexpected",
+                    message_sanitized=sanitizar_mensagem_erro(erro),
+                    traceback_sanitized=tb,
+                )
+                raise
+
+        duracao_ms = (time.perf_counter() - inicio) * 1000.0
+        if collector is not None:
+            if nome_no == "guardrail" and collector.initial_pattern is None and update.get("padrao_execucao"):
+                collector.initial_pattern = update.get("padrao_execucao")
+            status_no = "ok"
+            if update.get("status_api") == STATUS_ERRO_API:
+                status_no = "error"
+            elif update.get("modo_degradado") or update.get("status_api") == STATUS_DEGRADADO:
+                status_no = "degraded"
+            modelo_no = _extrair_modelo_no(nome_no, state, update, rag_antes, collector)
+            collector.record_node(
+                node=nome_no,
+                duration_ms=duracao_ms,
+                model=modelo_no,
+                status=status_no,
+            )
+        return update
+
+    _wrapper.__name__ = f"instrumentado_{nome_no}"
+    return _wrapper
+
+
 def construir_grafo():
     workflow = StateGraph(EstadoSistema)
 
     # 1. Registro dos nós (Guardrail/Seletor + Padrão + ReWOO + Reflexion + Fallback RAG + Consolidador)
-    workflow.add_node("guardrail", agente_guardrail)
-    workflow.add_node("extrator_perfil", agente_extrator_perfil)
-    workflow.add_node("retriever", agente_retriever)
-    workflow.add_node("analista_elegibilidade", agente_analista_elegibilidade)
-    workflow.add_node("comunicador", agente_comunicador)
+    workflow.add_node("guardrail", _instrumentar_no("guardrail", agente_guardrail))
+    workflow.add_node("extrator_perfil", _instrumentar_no("extrator_perfil", agente_extrator_perfil))
+    workflow.add_node("retriever", _instrumentar_no("retriever", agente_retriever))
+    workflow.add_node("analista_elegibilidade", _instrumentar_no("analista_elegibilidade", agente_analista_elegibilidade))
+    workflow.add_node("comunicador", _instrumentar_no("comunicador", agente_comunicador))
 
-    workflow.add_node("rewoo_planner", agente_rewoo_planner)
-    workflow.add_node("rewoo_worker", agente_rewoo_worker)
-    workflow.add_node("rewoo_solver", agente_rewoo_solver)
+    workflow.add_node("rewoo_planner", _instrumentar_no("rewoo_planner", agente_rewoo_planner))
+    workflow.add_node("rewoo_worker", _instrumentar_no("rewoo_worker", agente_rewoo_worker))
+    workflow.add_node("rewoo_solver", _instrumentar_no("rewoo_solver", agente_rewoo_solver))
 
-    workflow.add_node("reflexion_critico", agente_reflexion_critico)
-    workflow.add_node("reflexion_revisor", agente_reflexion_revisor)
-    workflow.add_node("fallback_rag", agente_fallback_rag)
-    workflow.add_node("consolidar_encaminhamento_ajuda", consolidar_encaminhamento_ajuda)
+    workflow.add_node("reflexion_critico", _instrumentar_no("reflexion_critico", agente_reflexion_critico))
+    workflow.add_node("reflexion_revisor", _instrumentar_no("reflexion_revisor", agente_reflexion_revisor))
+    workflow.add_node("fallback_rag", _instrumentar_no("fallback_rag", agente_fallback_rag))
+    workflow.add_node("consolidar_encaminhamento_ajuda", _instrumentar_no("consolidar_encaminhamento_ajuda", consolidar_encaminhamento_ajuda))
 
     # 2. Entrada e roteamento dinâmico pós-Guardrail
     workflow.add_edge(START, "guardrail")
@@ -279,4 +368,32 @@ def estado_inicial(mensagem: str) -> EstadoSistema:
 
 def executar_fluxo(mensagem: str) -> EstadoSistema:
     """Executa o grafo multiagente para a mensagem do usuário e retorna o EstadoSistema final."""
-    return app.invoke(estado_inicial(mensagem))
+    with correlation_scope(with_collector=True):
+        collector = get_metrics_collector()
+        inicio = time.perf_counter()
+        resultado = app.invoke(estado_inicial(mensagem))
+        total_ms = round((time.perf_counter() - inicio) * 1000.0, 2)
+
+        if collector is not None:
+            docs_count = len(resultado.get("documentos_encontrados") or [])
+            passos_rewoo = resultado.get("plano_rewoo") or []
+            eventos_fb = resultado.get("eventos_fallback") or []
+            log_event(
+                "performance",
+                "pipeline_execution",
+                component="sistema_multiagente.graph",
+                total_ms=total_ms,
+                lock_wait_ms=collector.lock_wait_ms,
+                lock_hold_ms=collector.lock_hold_ms if collector.lock_hold_ms is not None else total_ms,
+                initial_pattern=collector.initial_pattern or resultado.get("padrao_execucao"),
+                execution_pattern=resultado.get("padrao_execucao"),
+                status_api=resultado.get("status_api"),
+                degraded_mode=bool(resultado.get("modo_degradado")),
+                fallback_events_count=len(eventos_fb),
+                reflexion_iterations=int(resultado.get("iteracao_reflexion") or 0),
+                rewoo_steps_count=len(passos_rewoo),
+                nodes=collector.nodes,
+                rag_summary=collector.build_rag_summary(programs_final_count=docs_count),
+                llm_summary=collector.build_llm_summary(),
+            )
+        return resultado
