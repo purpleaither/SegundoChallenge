@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Callable, TypeVar
+from typing import Any, Callable, TypeVar
 import warnings
 
 from dotenv import load_dotenv
@@ -41,14 +41,23 @@ except Exception:  # pragma: no cover - opcional caso httpx2 não esteja instala
     _HTTPX2_CONNECT = ()
 
 PASTA_ATUAL = Path(__file__).resolve().parent
+PASTA_RAIZ = PASTA_ATUAL.parent
+if str(PASTA_RAIZ) not in sys.path:
+    sys.path.insert(0, str(PASTA_RAIZ))
 if str(PASTA_ATUAL) not in sys.path:
     sys.path.insert(0, str(PASTA_ATUAL))
+
+from observabilidade import get_current_node, get_metrics_collector, log_event
 
 if __package__:
     from .llm_providers import (  # noqa: E402
         PROVEDORES_SECUNDARIOS,
         eh_modelo_secundario_local,
         extrair_texto_resposta,
+        extrair_tokens_gemini,
+        finalizar_telemetria_chamada,
+        iniciar_telemetria_chamada,
+        registrar_telemetria_chamada,
         sanitizar_mensagem_erro,
     )
 else:
@@ -56,6 +65,10 @@ else:
         PROVEDORES_SECUNDARIOS,
         eh_modelo_secundario_local,
         extrair_texto_resposta,
+        extrair_tokens_gemini,
+        finalizar_telemetria_chamada,
+        iniciar_telemetria_chamada,
+        registrar_telemetria_chamada,
         sanitizar_mensagem_erro,
     )
 
@@ -208,14 +221,38 @@ class _CircuitBreakerLLM:
                     return False
                 # TTL expirado -> permite sonda half-open
                 self.cooldown_ate.pop(alvo, None)
+                log_event(
+                    "application",
+                    "circuit_breaker_transition",
+                    component="sistema_multiagente.config",
+                    provider=provedor,
+                    target_key=alvo,
+                    from_state="open_cooldown",
+                    to_state="half_open",
+                )
         return True
 
     def registrar_sucesso(self, chave: str, provedor: str | None = None) -> None:
+        tinha_falha = (
+            chave in self.cooldown_ate
+            or chave in self.falhas_consecutivas
+            or (provedor and (f"provedor:{provedor}" in self.cooldown_ate or f"provedor:{provedor}" in self.falhas_consecutivas))
+        )
         self.cooldown_ate.pop(chave, None)
         self.falhas_consecutivas.pop(chave, None)
         if provedor:
             self.cooldown_ate.pop(f"provedor:{provedor}", None)
             self.falhas_consecutivas.pop(f"provedor:{provedor}", None)
+        if tinha_falha:
+            log_event(
+                "application",
+                "circuit_breaker_transition",
+                component="sistema_multiagente.config",
+                provider=provedor,
+                target_key=chave,
+                from_state="half_open",
+                to_state="closed",
+            )
 
     def registrar_falha(
         self,
@@ -228,12 +265,34 @@ class _CircuitBreakerLLM:
     ) -> None:
         if categoria == ERRO_PERMANENTE_MODELO:
             self.permanentes.add(chave)
+            log_event(
+                "application",
+                "circuit_breaker_transition",
+                component="sistema_multiagente.config",
+                level="WARNING",
+                provider=provedor,
+                target_key=chave,
+                from_state="closed",
+                to_state="quarantined_permanent",
+                error_category=categoria,
+            )
             return
         if categoria == ERRO_AUTENTICACAO_PROVEDOR:
             if provedor:
                 self.provedores_bloqueados.add(provedor)
             else:
                 self.permanentes.add(chave)
+            log_event(
+                "application",
+                "circuit_breaker_transition",
+                component="sistema_multiagente.config",
+                level="ERROR",
+                provider=provedor,
+                target_key=f"provedor:{provedor}" if provedor else chave,
+                from_state="closed",
+                to_state="provider_blocked",
+                error_category=categoria,
+            )
             return
         if categoria == ERRO_TRANSITORIO:
             alvo = f"provedor:{provedor}" if (bloquear_provedor_em_cooldown and provedor) else chave
@@ -241,6 +300,19 @@ class _CircuitBreakerLLM:
             self.falhas_consecutivas[alvo] = n_falhas
             duracao = min(cooldown_max, cooldown_base * (2 ** (n_falhas - 1)))
             self.cooldown_ate[alvo] = _relogio() + duracao
+            log_event(
+                "application",
+                "circuit_breaker_transition",
+                component="sistema_multiagente.config",
+                level="WARNING",
+                provider=provedor,
+                target_key=alvo,
+                from_state="closed" if n_falhas == 1 else "open_cooldown",
+                to_state="open_cooldown",
+                error_category=categoria,
+                cooldown_seconds=round(duracao, 2),
+                consecutive_failures=n_falhas,
+            )
 
 
 _CACHE_LLMS: dict[tuple[str, float, int], ChatGoogleGenerativeAI] = {}
@@ -461,34 +533,185 @@ def _eh_erro_recuperavel_modelo(erro: Exception) -> bool:
     )
 
 
+def _registrar_outbound_llm(
+    *,
+    provider: str,
+    endpoint_logical: str,
+    model: str | None,
+    tier: str,
+    agent: str,
+    call_mode: str,
+    schema_name: str | None,
+    attempt: int,
+    max_attempts: int,
+    latency_ms: float,
+    success: bool,
+    telemetry: dict[str, Any],
+    error: BaseException | None = None,
+    error_category: str | None = None,
+) -> None:
+    resolved_model = telemetry.get("model") or model
+    http_status = telemetry.get("http_status")
+    if http_status is None and error is not None:
+        http_status = _extrair_codigo_http(error)
+    if http_status is None and success:
+        http_status = 200
+    token_source = telemetry.get("token_source") or "unavailable"
+    resolved_endpoint = telemetry.get("endpoint_logical") or endpoint_logical
+    target_host = telemetry.get("target_host") or (
+        "generativelanguage.googleapis.com" if provider == "gemini" else None
+    )
+
+    payload: dict[str, Any] = {
+        "direction": "outbound",
+        "api_kind": "llm",
+        "provider": provider,
+        "endpoint_logical": resolved_endpoint,
+        "target_host": target_host,
+        "model": resolved_model,
+        "tier": tier,
+        "agent": agent,
+        "node": get_current_node() or agent,
+        "call_mode": call_mode,
+        "schema_name": schema_name,
+        "attempt": attempt,
+        "max_attempts": max_attempts,
+        "latency_ms": round(latency_ms, 2),
+        "http_status": http_status,
+        "success": success,
+        "error_category": error_category,
+        "error_message": sanitizar_mensagem_erro(error) if error is not None else None,
+        "input_tokens": telemetry.get("input_tokens"),
+        "output_tokens": telemetry.get("output_tokens"),
+        "total_tokens": telemetry.get("total_tokens"),
+        "token_source": token_source,
+        "response_format_fallback": telemetry.get("response_format_fallback"),
+    }
+    log_event(
+        "access",
+        "outbound_api_call",
+        component="sistema_multiagente.config",
+        level="INFO" if success else "WARNING",
+        **payload,
+    )
+    collector = get_metrics_collector()
+    if collector is not None:
+        collector.record_llm_call(payload)
+
+
 def _executar_com_retry(
     fn: Callable[[], T],
     max_tentativas: int,
     fail_fast_conexao: bool = False,
+    *,
+    provider: str = "gemini",
+    endpoint_logical: str = "gemini/generate",
+    model: str | None = None,
+    tier: str = TIER_EQUILIBRADO,
+    agent: str = "desconhecido",
+    call_mode: str = "text",
+    schema_name: str | None = None,
 ) -> T:
-    """Executa uma chamada com backoff exponencial + jitter apenas em erros transitórios."""
+    """Executa uma chamada com backoff exponencial + jitter e telemetria por tentativa."""
+    tentativa_atual = 0
+
+    def _tentativa_instrumentada() -> T:
+        nonlocal tentativa_atual
+        tentativa_atual += 1
+        telemetria, tok = iniciar_telemetria_chamada()
+        inicio = time.perf_counter()
+        try:
+            resultado = fn()
+            duracao_ms = (time.perf_counter() - inicio) * 1000.0
+            modelo_final = model
+            if isinstance(resultado, tuple) and len(resultado) == 2 and isinstance(resultado[1], str):
+                modelo_final = resultado[1]
+            _registrar_outbound_llm(
+                provider=provider,
+                endpoint_logical=endpoint_logical,
+                model=modelo_final,
+                tier=tier,
+                agent=agent,
+                call_mode=call_mode,
+                schema_name=schema_name,
+                attempt=tentativa_atual,
+                max_attempts=max_tentativas,
+                latency_ms=duracao_ms,
+                success=True,
+                telemetry=telemetria,
+            )
+            return resultado
+        except Exception as erro:
+            duracao_ms = (time.perf_counter() - inicio) * 1000.0
+            categoria = classificar_erro_llm(erro)
+            _registrar_outbound_llm(
+                provider=provider,
+                endpoint_logical=endpoint_logical,
+                model=model,
+                tier=tier,
+                agent=agent,
+                call_mode=call_mode,
+                schema_name=schema_name,
+                attempt=tentativa_atual,
+                max_attempts=max_tentativas,
+                latency_ms=duracao_ms,
+                success=False,
+                telemetry=telemetria,
+                error=erro,
+                error_category=categoria,
+            )
+            raise
+        finally:
+            finalizar_telemetria_chamada(tok)
+
     if max_tentativas <= 1:
-        return fn()
+        return _tentativa_instrumentada()
 
     def _deve_retentar(exc: BaseException) -> bool:
         if fail_fast_conexao and _eh_erro_conexao_recusada(exc):
             return False
         return classificar_erro_llm(exc) == ERRO_TRANSITORIO
 
+    def _antes_de_dormir(retry_state) -> None:
+        collector = get_metrics_collector()
+        if collector is not None:
+            collector.increment_retry()
+        exc = retry_state.outcome.exception() if retry_state.outcome else None
+        categoria = classificar_erro_llm(exc) if exc is not None else ERRO_TRANSITORIO
+        espera = getattr(retry_state.next_action, "sleep", None)
+        log_event(
+            "application",
+            "llm_retry_scheduled",
+            component="sistema_multiagente.config",
+            level="WARNING",
+            provider=provider,
+            model=model,
+            agent=agent,
+            node=get_current_node() or agent,
+            attempt=retry_state.attempt_number,
+            max_attempts=max_tentativas,
+            error_category=categoria,
+            wait_seconds=round(float(espera), 3) if isinstance(espera, (int, float)) else None,
+        )
+
     retrying = Retrying(
         stop=stop_after_attempt(max_tentativas),
         wait=wait_exponential_jitter(initial=0.8, max=5.0, jitter=0.5),
         retry=retry_if_exception(_deve_retentar),
+        before_sleep=_antes_de_dormir,
         sleep=_dormir,
         reraise=True,
     )
-    return retrying(fn)
+    return retrying(_tentativa_instrumentada)
 
 
 def _invocar_com_fallback(
     agente: str,
     executar_gemini: Callable[[str, float, int], T],
     executar_secundario: Callable[[object, str, float, int], tuple[T, str]],
+    *,
+    call_mode: str = "text",
+    schema_name: str | None = None,
 ) -> tuple[T, str]:
     """Orquestra Camada 1 (tiers Gemini + tenacity + TTL) e Camada 2 (provedores secundários opt-in)."""
     tier = TIER_POR_AGENTE.get(agente, TIER_EQUILIBRADO)
@@ -506,6 +729,13 @@ def _invocar_com_fallback(
                 resultado = _executar_com_retry(
                     lambda m=nome_modelo: executar_gemini(m, temperatura, timeout),
                     max_tentativas=max_tentativas,
+                    provider="gemini",
+                    endpoint_logical="gemini/generate",
+                    model=nome_modelo,
+                    tier=tier,
+                    agent=agente,
+                    call_mode=call_mode,
+                    schema_name=schema_name,
                 )
                 _CIRCUIT_BREAKER.registrar_sucesso(nome_modelo, provedor="gemini")
                 return resultado, nome_modelo
@@ -522,6 +752,19 @@ def _invocar_com_fallback(
                     cooldown_max=cooldown_max,
                 )
                 if categoria == ERRO_NAO_RECUPERAVEL:
+                    log_event(
+                        "error",
+                        "outbound_api_error",
+                        component="sistema_multiagente.config",
+                        level="ERROR",
+                        provider="gemini",
+                        model=nome_modelo,
+                        agent=agente,
+                        node=get_current_node() or agente,
+                        error_type=type(erro).__name__,
+                        error_category=categoria,
+                        message_sanitized=sanitizar_mensagem_erro(erro),
+                    )
                     raise
                 if categoria == ERRO_AUTENTICACAO_PROVEDOR:
                     break
@@ -535,11 +778,19 @@ def _invocar_com_fallback(
         if not _CIRCUIT_BREAKER.esta_disponivel(chave_cb, provedor=nome_provedor):
             continue
         eh_local = nome_provedor == "ollama"
+        endpoint_sec = "ollama:/api/chat" if eh_local else "openai_compat:/chat/completions"
         try:
             resultado, modelo_rotulo = _executar_com_retry(
                 lambda p=provedor: executar_secundario(p, tier, temperatura, timeout),
                 max_tentativas=1 if eh_local else max_tentativas,
                 fail_fast_conexao=eh_local,
+                provider=nome_provedor,
+                endpoint_logical=endpoint_sec,
+                model=None,
+                tier=tier,
+                agent=agente,
+                call_mode=call_mode,
+                schema_name=schema_name,
             )
             _CIRCUIT_BREAKER.registrar_sucesso(chave_cb, provedor=nome_provedor)
             return resultado, modelo_rotulo
@@ -559,13 +810,48 @@ def _invocar_com_fallback(
                 bloquear_provedor_em_cooldown=True,
             )
             if categoria == ERRO_NAO_RECUPERAVEL:
+                log_event(
+                    "error",
+                    "outbound_api_error",
+                    component="sistema_multiagente.config",
+                    level="ERROR",
+                    provider=nome_provedor,
+                    agent=agente,
+                    node=get_current_node() or agente,
+                    error_type=type(erro).__name__,
+                    error_category=categoria,
+                    message_sanitized=sanitizar_mensagem_erro(erro),
+                )
                 raise
 
     if ultimo_erro is not None:
+        log_event(
+            "error",
+            "outbound_api_error",
+            component="sistema_multiagente.config",
+            level="ERROR",
+            agent=agente,
+            node=get_current_node() or agente,
+            error_type=type(ultimo_erro).__name__,
+            error_category=classificar_erro_llm(ultimo_erro),
+            message_sanitized=sanitizar_mensagem_erro(ultimo_erro),
+        )
         raise ultimo_erro
-    raise RuntimeError(
+    erro_sem_provedor = RuntimeError(
         "Nenhum provedor LLM disponível no momento (GOOGLE_API_KEY ausente ou circuit breaker ativo)."
     )
+    log_event(
+        "error",
+        "outbound_api_error",
+        component="sistema_multiagente.config",
+        level="ERROR",
+        agent=agente,
+        node=get_current_node() or agente,
+        error_type="RuntimeError",
+        error_category="unavailable",
+        message_sanitized=sanitizar_mensagem_erro(erro_sem_provedor),
+    )
+    raise erro_sem_provedor
 
 
 def invocar_estruturado(
@@ -579,7 +865,21 @@ def invocar_estruturado(
 
     def _chamar_gemini(nome_modelo: str, temperatura: float, timeout: int) -> T:
         modelo = obter_llm(nome_modelo, temperature=temperatura, timeout=timeout)
-        resultado = modelo.with_structured_output(schema).invoke(mensagens)
+        if isinstance(modelo, ChatGoogleGenerativeAI):
+            bruto = modelo.with_structured_output(schema, include_raw=True).invoke(mensagens)
+            if isinstance(bruto, dict):
+                raw_msg = bruto.get("raw")
+                tokens = extrair_tokens_gemini(raw_msg)
+                if tokens:
+                    registrar_telemetria_chamada(**tokens)
+                parsing_error = bruto.get("parsing_error")
+                if parsing_error is not None:
+                    raise parsing_error
+                resultado = bruto.get("parsed")
+            else:
+                resultado = bruto
+        else:
+            resultado = modelo.with_structured_output(schema).invoke(mensagens)
         if resultado is None:
             raise ValueError(f"Saída estruturada vazia em '{nome_modelo}' para {schema.__name__}.")
         return resultado
@@ -594,7 +894,13 @@ def invocar_estruturado(
             timeout_tier=timeout,
         )
 
-    return _invocar_com_fallback(agente, _chamar_gemini, _chamar_secundario)
+    return _invocar_com_fallback(
+        agente,
+        _chamar_gemini,
+        _chamar_secundario,
+        call_mode="structured",
+        schema_name=schema.__name__,
+    )
 
 
 def invocar_texto(
@@ -608,6 +914,9 @@ def invocar_texto(
     def _chamar_gemini(nome_modelo: str, temperatura: float, timeout: int) -> str:
         modelo = obter_llm(nome_modelo, temperature=temperatura, timeout=timeout)
         resposta = modelo.invoke(mensagens)
+        tokens = extrair_tokens_gemini(resposta)
+        if tokens:
+            registrar_telemetria_chamada(**tokens)
         texto = extrair_texto_resposta(resposta)
         if not texto:
             raise ValueError(f"Resposta textual vazia em '{nome_modelo}'.")
@@ -622,7 +931,13 @@ def invocar_texto(
             timeout_tier=timeout,
         )
 
-    return _invocar_com_fallback(agente, _chamar_gemini, _chamar_secundario)
+    return _invocar_com_fallback(
+        agente,
+        _chamar_gemini,
+        _chamar_secundario,
+        call_mode="text",
+        schema_name=None,
+    )
 
 
 def __getattr__(name: str):
