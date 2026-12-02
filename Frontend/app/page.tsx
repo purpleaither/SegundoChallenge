@@ -39,6 +39,7 @@ type Message = {
   programas?: Programa[];
   fontes?: Referencia[];
   erro?: boolean;
+  animate?: boolean;
 };
 const suggestions = [
   "Quais benefícios posso receber?",
@@ -148,17 +149,37 @@ export default function Page() {
   const audio = { ...speech, play: (id: string, text: string) => { voice.cancel(); speech.play(id, text); } };
   const requestRef = useRef<AbortController | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const followRef = useRef(true);
+  const lastScrollTop = useRef(0);
   useEffect(() => {
-    if (view === "chat")
-      endRef.current?.scrollIntoView({
-        behavior:
-          document.documentElement.dataset.reduceMotion === "true" ||
-          window.matchMedia("(prefers-reduced-motion: reduce)").matches
-            ? "instant"
-            : "smooth",
-        block: "end",
-      });
-  }, [messages, loading, view]);
+    if (view !== "chat") return;
+    followRef.current = true;
+    endRef.current?.scrollIntoView({
+      behavior:
+        document.documentElement.dataset.reduceMotion === "true" ||
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches
+          ? "instant"
+          : "smooth",
+      block: "end",
+    });
+  }, [messages.length, loading, view]);
+  // Enquanto o texto aparece, a tela acompanha — a menos que a pessoa tenha rolado para cima para ler.
+  function handleChatScroll() {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (el.scrollTop < lastScrollTop.current - 2) followRef.current = false;
+    else if (el.scrollHeight - el.scrollTop - el.clientHeight < 80) followRef.current = true;
+    lastScrollTop.current = el.scrollTop;
+  }
+  function followTyping() {
+    const el = scrollRef.current;
+    if (el && followRef.current) el.scrollTop = el.scrollHeight;
+  }
+  function finishTyping(index: number) {
+    setMessages((current) => current.map((m, i) => (i === index && m.animate ? { ...m, animate: false } : m)));
+  }
+  const typing = messages.some((m) => m.animate);
   useEffect(() => () => requestRef.current?.abort(), []);
   function navigate(next: View) {
     if (next !== view) { voice.cancel(); speech.reset(); }
@@ -188,7 +209,7 @@ export default function Page() {
       if (controller.signal.aborted || requestRef.current !== controller) return;
       setMessages((current) => [
         ...current,
-        { role: "assistant", text: resposta, programas, aviso, apoio, fala, status, fontes },
+        { role: "assistant", text: resposta, programas, aviso, apoio, fala, status, fontes, animate: true },
       ]);
       const context = playbackContext.current;
       if (context.autoRead && context.view === "chat" && !context.recording && (status !== "erro_api" || apoio)) {
@@ -363,12 +384,13 @@ export default function Page() {
                   </p>
                 </div>
               </div>
-              <div className="chat-scroll">
+              <div className="chat-scroll" ref={scrollRef} onScroll={handleChatScroll}>
                 <div
                   className="messages"
                   role="log"
                   aria-label="Mensagens da conversa"
                   aria-live="polite"
+                  aria-busy={typing}
                 >
                   {messages.length === 0 && (
                     <div className="chat-welcome">
@@ -391,7 +413,7 @@ export default function Page() {
                       </span>
                       {m.role === "assistant" && <ReplyAudio speech={audio} id={`reply-${i}`} text={speechText(m.fala ?? [m.text, m.apoio].filter(Boolean).join("\n\n"))} label={`resposta ${i + 1}`} />}
                       {m.role === "assistant" && !m.erro
-                        ? <AssistantMessage text={m.text} programas={m.programas} notice={m.aviso} sources={m.fontes} support={m.apoio} failed={m.status === "erro_api"} />
+                        ? <AssistantMessage text={m.text} programas={m.programas} notice={m.aviso} sources={m.fontes} support={m.apoio} failed={m.status === "erro_api"} animate={m.animate} onProgress={followTyping} onDone={() => finishTyping(i)} />
                         : <div className={`bubble ${m.erro ? "error" : ""}`}>{m.text}</div>}
 
                     </div>
