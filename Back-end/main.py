@@ -4,7 +4,7 @@ import os
 import asyncio
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -18,12 +18,23 @@ from starlette.concurrency import run_in_threadpool
 from multiagent_service import configured, execute_pipeline, response_from_state, PipelineUnavailable, PipelineBusy
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "Dados-RAG"))
+
+from observabilidade import (
+    configure_logging,
+    log_event,
+    sanitizar_mensagem_erro,
+    set_request_meta,
+)
+from observabilidade.middleware import install_observability
 
 from RAG.dataset import CSV_PATH, program_as_api_record, read_programs
 from RAG.rag import (
     KnowledgeBase,
     ModelUnavailableError,
+    VECTOR_DB_PATH,
     compose_answer,
 )
 
@@ -283,10 +294,42 @@ def consume_audio_reservation(conversation_id: UUID, reservation_id: UUID) -> No
             )
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    cfg = configure_logging(service="guia-backend")
+    fallback_order = [
+        item.strip().lower()
+        for item in os.getenv("LLM_FALLBACK_ORDER", "").split(",")
+        if item.strip()
+    ]
+    log_event(
+        "application",
+        "app_startup",
+        component="Back-end.main",
+        multiagent_configured=configured(),
+        gemini_configured=bool(os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")),
+        fallback_providers=fallback_order,
+        vector_db_exists=VECTOR_DB_PATH.exists(),
+        log_dir_active=cfg.get("log_dir"),
+        log_rotation_mode=cfg.get("rotation_mode"),
+        client_ip_mode=os.getenv("LOG_CLIENT_IP_MODE", "omit").strip().lower() or "omit",
+    )
+    try:
+        yield
+    finally:
+        log_event(
+            "application",
+            "app_shutdown",
+            component="Back-end.main",
+            status="ok",
+        )
+
+
 app = FastAPI(
     title="Assistente Institucional de Benefícios",
     description="Consulta informações institucionais revisadas sobre benefícios.",
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -296,12 +339,23 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],
 )
+install_observability(app, component="Back-end.http")
 
 
 def load_programs(path: Path | None = None) -> list[Benefit]:
     try:
         rows = read_programs(path or CSV_PATH)
     except (OSError, ValueError) as exc:
+        log_event(
+            "error",
+            "dataset_load_error",
+            component="Back-end.main",
+            level="ERROR",
+            http_status=500,
+            error_type=type(exc).__name__,
+            error_category="dataset_error",
+            message_sanitized=sanitizar_mensagem_erro(exc),
+        )
         raise HTTPException(
             status_code=500,
             detail=f"Não foi possível carregar a base local de programas sociais: {exc}",
@@ -310,6 +364,16 @@ def load_programs(path: Path | None = None) -> list[Benefit]:
     try:
         return [Benefit.model_validate(program_as_api_record(row)) for row in rows]
     except (TypeError, ValueError) as exc:
+        log_event(
+            "error",
+            "dataset_validation_error",
+            component="Back-end.main",
+            level="ERROR",
+            http_status=500,
+            error_type=type(exc).__name__,
+            error_category="dataset_error",
+            message_sanitized=sanitizar_mensagem_erro(exc),
+        )
         raise HTTPException(
             status_code=500,
             detail="Há um programa com estrutura inválida na base CSV.",
@@ -446,11 +510,16 @@ async def orient(request: AssistantRequest):
     try:
         state = await asyncio.wait_for(run_in_threadpool(execute_pipeline, question), timeout=110)
         result = response_from_state(state, load_programs())
+        set_request_meta(
+            status_api=result.get("status"),
+            execution_pattern=result.get("execution_pattern"),
+        )
     except PipelineBusy:
         raise HTTPException(429, "O assistente está atendendo outra solicitação. Tente novamente em instantes.", headers={"Retry-After":"2"})
     except PipelineUnavailable as error:
         raise HTTPException(503, str(error))
     except TimeoutError:
+        set_request_meta(timed_out=True)
         raise HTTPException(504, "A orientação demorou mais que o esperado. Tente novamente em instantes.")
     # Provider failures retain a separate support message if the guardrail identified one.
     # No fallback to a different pipeline or fabricated successful answer is performed.
