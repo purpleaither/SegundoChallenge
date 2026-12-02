@@ -7,8 +7,13 @@ import re
 import sys
 
 PASTA_ATUAL = Path(__file__).resolve().parent
+PASTA_RAIZ = PASTA_ATUAL.parent
+if str(PASTA_RAIZ) not in sys.path:
+    sys.path.insert(0, str(PASTA_RAIZ))
 if str(PASTA_ATUAL) not in sys.path:
     sys.path.insert(0, str(PASTA_ATUAL))
+
+from observabilidade import configure_logging, correlation_scope
 
 if __package__:
     from .config import TIER_POR_AGENTE
@@ -246,7 +251,9 @@ def main() -> None:
         print("Nenhuma mensagem informada. Encerrando.", file=sys.stderr)
         sys.exit(1)
 
-    estado_final = executar_fluxo(mensagem)
+    configure_logging(service="guia-cli", stdout_enabled=False)
+    with correlation_scope(source="cli"):
+        estado_final = executar_fluxo(mensagem)
 
     if args.debug:
         exibir_debug(estado_final)

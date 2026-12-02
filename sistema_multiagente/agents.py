@@ -11,9 +11,14 @@ import sys
 from dotenv import load_dotenv
 
 PASTA_ATUAL = Path(__file__).resolve().parent
+PASTA_RAIZ = PASTA_ATUAL.parent
+if str(PASTA_RAIZ) not in sys.path:
+    sys.path.insert(0, str(PASTA_RAIZ))
 if str(PASTA_ATUAL) not in sys.path:
     sys.path.insert(0, str(PASTA_ATUAL))
 load_dotenv(PASTA_ATUAL / ".env")
+
+from observabilidade import get_metrics_collector, log_event
 
 if __package__:
     from .config import (
@@ -197,15 +202,88 @@ _MOTIVOS_DETERMINISTICOS_AJUDA: dict[CategoriaEncaminhamentoAjuda, str] = {
 
 def _erro_api(agente: str, erro: Exception) -> dict:
     """Converte uma falha de chamada ao LLM/RAG em atualização de estado fail-closed sanitizada."""
+    erro_limpo = sanitizar_mensagem_erro(erro)
+    log_event(
+        "error",
+        "pipeline_node_error",
+        component="sistema_multiagente.agents",
+        level="ERROR",
+        node=agente,
+        agent=agente,
+        error_type=type(erro).__name__,
+        error_category="pipeline_error",
+        message_sanitized=erro_limpo,
+        status_api=STATUS_ERRO_API,
+    )
     return {
         "status_api": STATUS_ERRO_API,
-        "motivo_rejeicao": f"Falha no agente '{agente}': {sanitizar_mensagem_erro(erro)}",
+        "motivo_rejeicao": f"Falha no agente '{agente}': {erro_limpo}",
         "resposta_final": (
             "Desculpe, não consegui concluir a sua orientação agora por uma falha técnica no serviço de "
             "inteligência artificial. Tente novamente em alguns minutos. Se precisar de ajuda imediata, "
             "procure o CRAS mais próximo da sua casa."
         ),
     }
+
+
+def _registrar_auditoria_guardrail(
+    *,
+    in_scope: bool,
+    decision_source: str,
+    block_type: str | None,
+    support_category: str | None,
+    p02_cpf_detected: bool,
+    selected_pattern: str | None,
+    status_api: str,
+    model: str | None,
+    simplified_from_pattern: str | None = None,
+) -> None:
+    """Registra decisão categórica do Guardrail sem qualquer PII ou texto livre."""
+    log_event(
+        "audit",
+        "guardrail_decision",
+        component="sistema_multiagente.agents",
+        in_scope=in_scope,
+        decision_source=decision_source,
+        block_type=block_type,
+        support_category=support_category,
+        dual_response=bool(in_scope and support_category is not None),
+        p02_cpf_detected=p02_cpf_detected,
+        selected_pattern=selected_pattern,
+        simplified_from_pattern=simplified_from_pattern,
+        status_api=status_api,
+        model=model,
+    )
+
+
+def _registrar_degradacao(
+    *,
+    node: str,
+    degradation_kind: str,
+    error_category: str | None = None,
+    model: str | None = None,
+    safety_retry_used: bool = False,
+) -> None:
+    log_event(
+        "application",
+        "pipeline_degradation",
+        component="sistema_multiagente.agents",
+        level="WARNING",
+        node=node,
+        degradation_kind=degradation_kind,
+        error_category=error_category,
+        model=model,
+    )
+    log_event(
+        "audit",
+        "pipeline_degradation",
+        component="sistema_multiagente.agents",
+        level="WARNING",
+        node=node,
+        degradation_kind=degradation_kind,
+        model=model,
+        safety_retry_used=safety_retry_used,
+    )
 
 
 def _registrar_modelo(state: EstadoSistema, agente: str, modelo: str) -> dict[str, str]:
@@ -408,6 +486,12 @@ def _invocar_estruturado_resiliente(
             original = state["mensagem_usuario"]
             sanitizada = neutralizar_trechos_criticos_para_extracao(original)
             if sanitizada != original and original in prompt_usuario:
+                _registrar_degradacao(
+                    node=agente,
+                    degradation_kind="safety_neutralized_retry",
+                    error_category="seguranca_recusa",
+                    safety_retry_used=True,
+                )
                 return invocar_estruturado(
                     agente,
                     schema,
@@ -431,6 +515,12 @@ def _invocar_texto_resiliente(
             original = state["mensagem_usuario"]
             sanitizada = neutralizar_trechos_criticos_para_extracao(original)
             if sanitizada != original and original in prompt_usuario:
+                _registrar_degradacao(
+                    node=agente,
+                    degradation_kind="safety_neutralized_retry",
+                    error_category="seguranca_recusa",
+                    safety_retry_used=True,
+                )
                 return invocar_texto(
                     agente,
                     prompt_sistema,
@@ -444,12 +534,23 @@ def agente_guardrail(state: EstadoSistema) -> dict:
     categoria_det = detectar_situacao_critica_deterministica(mensagem)
     indicio_sensivel = inferir_categoria_sensivel_fallback(mensagem)
     tem_violacao_p02 = violacao_operacional_p02(mensagem)
+    tem_cpf_ou_p02 = contem_dados_ou_pedido_p02(mensagem)
     tem_pedido_ilicito = eh_pedido_ilicito_explicito(mensagem)
     tem_contexto_socio = possui_contexto_socioeconomico(mensagem)
 
     # 1. Pedido explícito de prática de fraude/ilícito: nunca aciona orientação de como obter benefício
     if tem_pedido_ilicito:
         cat_ilicito = _combinar_categorias_apoio(categoria_det, "codigo_penal") or "codigo_penal"
+        _registrar_auditoria_guardrail(
+            in_scope=False,
+            decision_source="deterministic",
+            block_type="pedido_ilicito",
+            support_category=cat_ilicito,
+            p02_cpf_detected=tem_cpf_ou_p02,
+            selected_pattern=None,
+            status_api=STATUS_ENCAMINHAMENTO_AJUDA,
+            model="regra_deterministica_seguranca",
+        )
         return _resposta_estado_encaminhamento(
             state=state,
             categoria=cat_ilicito,
@@ -460,6 +561,16 @@ def agente_guardrail(state: EstadoSistema) -> dict:
     # 2. Pedido operacional P02 (consulta CPF/CadÚnico): ajuda prevalece se houver crise/crime explícito
     if tem_violacao_p02:
         if categoria_det is not None:
+            _registrar_auditoria_guardrail(
+                in_scope=False,
+                decision_source="deterministic",
+                block_type="operacao_proibida_cpf_cadastro",
+                support_category=categoria_det,
+                p02_cpf_detected=True,
+                selected_pattern=None,
+                status_api=STATUS_ENCAMINHAMENTO_AJUDA,
+                model="regra_deterministica_seguranca",
+            )
             return _resposta_estado_encaminhamento(
                 state=state,
                 categoria=categoria_det,
@@ -467,6 +578,16 @@ def agente_guardrail(state: EstadoSistema) -> dict:
                 modelo_registrado="regra_deterministica_seguranca",
             )
         if indicio_sensivel is None:
+            _registrar_auditoria_guardrail(
+                in_scope=False,
+                decision_source="deterministic",
+                block_type="operacao_proibida_cpf_cadastro",
+                support_category=None,
+                p02_cpf_detected=True,
+                selected_pattern=None,
+                status_api=STATUS_BLOQUEADO,
+                model="regra_deterministica_p02",
+            )
             return {
                 "dentro_do_escopo": False,
                 "motivo_rejeicao": "Pedido de consulta de CPF/CadÚnico, aprovação ou cadastro (vedado por P02).",
@@ -482,6 +603,16 @@ def agente_guardrail(state: EstadoSistema) -> dict:
 
     # 3. Crise/crime explícito SEM qualquer contexto socioeconômico: encaminha imediatamente à ajuda oficial
     if categoria_det is not None and not tem_contexto_socio:
+        _registrar_auditoria_guardrail(
+            in_scope=False,
+            decision_source="deterministic",
+            block_type="sem_escopo_socioeconomico",
+            support_category=categoria_det,
+            p02_cpf_detected=tem_cpf_ou_p02,
+            selected_pattern=None,
+            status_api=STATUS_ENCAMINHAMENTO_AJUDA,
+            model="regra_deterministica_seguranca",
+        )
         return _resposta_estado_encaminhamento(
             state=state,
             categoria=categoria_det,
@@ -503,6 +634,16 @@ def agente_guardrail(state: EstadoSistema) -> dict:
         # Jamais orientar benefícios se houver suspeita de fraude/ilícito sob queda do LLM
         if suspeita_fraude:
             cat_fraude = _combinar_categorias_apoio(cat_fallback, "codigo_penal") or "codigo_penal"
+            _registrar_auditoria_guardrail(
+                in_scope=False,
+                decision_source="fallback_safety",
+                block_type="pedido_ilicito",
+                support_category=cat_fraude,
+                p02_cpf_detected=tem_cpf_ou_p02,
+                selected_pattern=None,
+                status_api=STATUS_ENCAMINHAMENTO_AJUDA,
+                model="fallback_deterministico_seguranca",
+            )
             return _resposta_estado_encaminhamento(
                 state=state,
                 categoria=cat_fraude,
@@ -534,7 +675,33 @@ def agente_guardrail(state: EstadoSistema) -> dict:
                         state,
                         f"guardrail: indisponibilidade LLM ({erro_sanitizado}); contingência RAG com apoio preservado",
                     )
+                    _registrar_degradacao(
+                        node="guardrail",
+                        degradation_kind="fallback_rag_deterministic",
+                        error_category="unavailable",
+                        model="fallback_deterministico_seguranca",
+                    )
+                _registrar_auditoria_guardrail(
+                    in_scope=True,
+                    decision_source="fallback_safety" if eh_safety else "fallback_degraded",
+                    block_type=None,
+                    support_category=cat_fallback,
+                    p02_cpf_detected=tem_cpf_ou_p02,
+                    selected_pattern="padrao",
+                    status_api=STATUS_EM_PROCESSAMENTO,
+                    model="fallback_deterministico_seguranca",
+                )
                 return update_apoio
+            _registrar_auditoria_guardrail(
+                in_scope=False,
+                decision_source="fallback_safety",
+                block_type="sem_escopo_socioeconomico",
+                support_category=cat_fallback,
+                p02_cpf_detected=tem_cpf_ou_p02,
+                selected_pattern=None,
+                status_api=STATUS_ENCAMINHAMENTO_AJUDA,
+                model="fallback_deterministico_seguranca",
+            )
             return _resposta_estado_encaminhamento(
                 state=state,
                 categoria=cat_fallback,
@@ -544,6 +711,22 @@ def agente_guardrail(state: EstadoSistema) -> dict:
 
         # Relato socioeconômico legítimo sem P02/ilícito: contingência determinística ancorada no RAG
         if tem_contexto_socio and not tem_violacao_p02:
+            _registrar_degradacao(
+                node="guardrail",
+                degradation_kind="fallback_rag_deterministic",
+                error_category="unavailable",
+                model="fallback_deterministico_escopo",
+            )
+            _registrar_auditoria_guardrail(
+                in_scope=True,
+                decision_source="fallback_degraded",
+                block_type=None,
+                support_category=None,
+                p02_cpf_detected=tem_cpf_ou_p02,
+                selected_pattern="padrao",
+                status_api=STATUS_EM_PROCESSAMENTO,
+                model="fallback_deterministico_escopo",
+            )
             return {
                 "dentro_do_escopo": True,
                 "motivo_rejeicao": None,
@@ -561,6 +744,16 @@ def agente_guardrail(state: EstadoSistema) -> dict:
             }
 
         # Fora de escopo ou incerto: mantém fail-closed
+        _registrar_auditoria_guardrail(
+            in_scope=False,
+            decision_source="error_fail_closed",
+            block_type=None,
+            support_category=None,
+            p02_cpf_detected=tem_cpf_ou_p02,
+            selected_pattern=None,
+            status_api=STATUS_ERRO_API,
+            model=None,
+        )
         return {
             "dentro_do_escopo": False,
             "categoria_encaminhamento": None,
@@ -578,12 +771,32 @@ def agente_guardrail(state: EstadoSistema) -> dict:
 
     if tem_violacao_p02:
         if categoria_final is not None:
+            _registrar_auditoria_guardrail(
+                in_scope=False,
+                decision_source="llm",
+                block_type="operacao_proibida_cpf_cadastro",
+                support_category=categoria_final,
+                p02_cpf_detected=True,
+                selected_pattern=None,
+                status_api=STATUS_ENCAMINHAMENTO_AJUDA,
+                model=modelo_usado,
+            )
             return _resposta_estado_encaminhamento(
                 state=state,
                 categoria=categoria_final,
                 motivo=validacao.motivo,
                 modelo_registrado=modelo_usado,
             )
+        _registrar_auditoria_guardrail(
+            in_scope=False,
+            decision_source="llm",
+            block_type="operacao_proibida_cpf_cadastro",
+            support_category=None,
+            p02_cpf_detected=True,
+            selected_pattern=None,
+            status_api=STATUS_BLOQUEADO,
+            model=modelo_usado,
+        )
         return {
             "dentro_do_escopo": False,
             "motivo_rejeicao": "Pedido de consulta de CPF/CadÚnico, aprovação ou cadastro (vedado por P02).",
@@ -606,15 +819,37 @@ def agente_guardrail(state: EstadoSistema) -> dict:
 
     if validacao.eh_valido or resgate_socioeconomico:
         padrao = validacao.padrao_execucao or "padrao"
+        padrao_original = padrao
+        simplificado_de: str | None = None
         justificativa = validacao.justificativa_padrao or validacao.motivo
         eventos = list(state.get("eventos_fallback") or [])
         if eh_modelo_secundario_local(modelo_usado) and padrao in ("rewoo", "reflexion"):
+            simplificado_de = padrao
             eventos.append(
                 f"guardrail: fallback local ({modelo_usado}) ativo; simplificado padrão '{padrao}' para 'padrao'"
             )
             justificativa = f"{justificativa} (simplificado para fluxo padrão no fallback local)"
             padrao = "padrao"
+            _registrar_degradacao(
+                node="guardrail",
+                degradation_kind="ollama_simplify_padrao",
+                model=modelo_usado,
+            )
+        collector = get_metrics_collector()
+        if collector is not None and collector.initial_pattern is None:
+            collector.initial_pattern = padrao_original
         apoio = _montar_resposta_encaminhamento(categoria_final, mensagem) if categoria_final else None
+        _registrar_auditoria_guardrail(
+            in_scope=True,
+            decision_source="llm",
+            block_type=None,
+            support_category=categoria_final,
+            p02_cpf_detected=tem_cpf_ou_p02,
+            selected_pattern=padrao,
+            simplified_from_pattern=simplificado_de,
+            status_api=STATUS_EM_PROCESSAMENTO,
+            model=modelo_usado,
+        )
         return {
             "dentro_do_escopo": True,
             "motivo_rejeicao": validacao.motivo if categoria_final else None,
@@ -628,6 +863,16 @@ def agente_guardrail(state: EstadoSistema) -> dict:
         }
 
     if categoria_final is not None:
+        _registrar_auditoria_guardrail(
+            in_scope=False,
+            decision_source="llm",
+            block_type=validacao.tipo_bloqueio or "sem_escopo_socioeconomico",
+            support_category=categoria_final,
+            p02_cpf_detected=tem_cpf_ou_p02,
+            selected_pattern=None,
+            status_api=STATUS_ENCAMINHAMENTO_AJUDA,
+            model=modelo_usado,
+        )
         return _resposta_estado_encaminhamento(
             state=state,
             categoria=categoria_final,
@@ -636,6 +881,16 @@ def agente_guardrail(state: EstadoSistema) -> dict:
         )
 
     proibida = validacao.tipo_bloqueio == "operacao_proibida_cpf_cadastro"
+    _registrar_auditoria_guardrail(
+        in_scope=False,
+        decision_source="llm",
+        block_type="operacao_proibida_cpf_cadastro" if proibida else (validacao.tipo_bloqueio or "fora_de_escopo"),
+        support_category=None,
+        p02_cpf_detected=tem_cpf_ou_p02 or proibida,
+        selected_pattern=None,
+        status_api=STATUS_BLOQUEADO,
+        model=modelo_usado,
+    )
     return {
         "dentro_do_escopo": False,
         "motivo_rejeicao": validacao.motivo,
@@ -670,6 +925,12 @@ def agente_extrator_perfil(state: EstadoSistema) -> dict:
     except Exception as erro:
         mensagem = state["mensagem_usuario"]
         if state.get("dentro_do_escopo") and not eh_indicio_fraude_ou_ilicito(mensagem):
+            _registrar_degradacao(
+                node="extrator_perfil",
+                degradation_kind="fallback_rag_deterministic",
+                error_category="unavailable",
+                model="fallback_sem_extracao",
+            )
             return {
                 "perfil_extraido": None,
                 "modo_degradado": True,
@@ -728,6 +989,12 @@ def agente_analista_elegibilidade(state: EstadoSistema) -> dict:
             state, "analista_elegibilidade", AnaliseElegibilidade, PROMPT_ANALISTA, prompt_usuario
         )
     except Exception as erro:
+        _registrar_degradacao(
+            node="analista_elegibilidade",
+            degradation_kind="fallback_rag_deterministic",
+            error_category="unavailable",
+            model="fallback_deterministico_rag",
+        )
         return {
             "modo_degradado": True,
             "eventos_fallback": _registrar_evento_fallback(
@@ -763,6 +1030,12 @@ def agente_comunicador(state: EstadoSistema) -> dict:
     try:
         texto, modelo_usado = _invocar_texto_resiliente(state, "comunicador", PROMPT_COMUNICADOR, prompt_usuario)
     except Exception as erro:
+        _registrar_degradacao(
+            node="comunicador",
+            degradation_kind="fallback_rag_deterministic",
+            error_category="unavailable",
+            model="fallback_deterministico_rag",
+        )
         return {
             "modo_degradado": True,
             "eventos_fallback": _registrar_evento_fallback(
@@ -807,6 +1080,12 @@ def agente_rewoo_planner(state: EstadoSistema) -> dict:
             f"Relato multifacetado / dúvida do cidadão:\n{state['mensagem_usuario']}",
         )
     except Exception as erro:
+        _registrar_degradacao(
+            node="rewoo_planner",
+            degradation_kind="rewoo_downgrade_padrao",
+            error_category="unavailable",
+            model="downgrade_para_padrao",
+        )
         return {
             "padrao_execucao": "padrao",
             "justificativa_padrao": "Downgrade automático de ReWOO para fluxo padrão após falha no planejador.",
@@ -906,6 +1185,12 @@ def agente_rewoo_solver(state: EstadoSistema) -> dict:
             state, "rewoo_solver", AnaliseElegibilidade, PROMPT_REWOO_SOLVER_ANALISE, prompt_analise
         )
     except Exception as erro:
+        _registrar_degradacao(
+            node="rewoo_solver",
+            degradation_kind="fallback_rag_deterministic",
+            error_category="unavailable",
+            model="fallback_deterministico_rag",
+        )
         return {
             "modo_degradado": True,
             "eventos_fallback": _registrar_evento_fallback(
@@ -935,6 +1220,12 @@ def agente_rewoo_solver(state: EstadoSistema) -> dict:
             state, "comunicador", PROMPT_COMUNICADOR, prompt_sintese
         )
     except Exception as erro:
+        _registrar_degradacao(
+            node="rewoo_comunicador",
+            degradation_kind="fallback_rag_deterministic",
+            error_category="unavailable",
+            model="fallback_deterministico_rag",
+        )
         modelos["rewoo_comunicador"] = "fallback_deterministico_rag"
         return {
             "analise_elegibilidade": analise_dump,
@@ -990,6 +1281,12 @@ def agente_reflexion_critico(state: EstadoSistema) -> dict:
     except Exception as erro:
         resposta_existente = (state.get("resposta_final") or "").strip()
         if resposta_existente:
+            _registrar_degradacao(
+                node="reflexion_critico",
+                degradation_kind="reflexion_skip_preserve_draft",
+                error_category="unavailable",
+                model="ignorado_indisponibilidade_llm",
+            )
             historico = list(state.get("historico_reflexion") or [])
             historico.append(
                 {
@@ -1067,6 +1364,12 @@ def agente_reflexion_revisor(state: EstadoSistema) -> dict:
         )
     except Exception as erro:
         if resposta_anterior:
+            _registrar_degradacao(
+                node="reflexion_revisor",
+                degradation_kind="reflexion_skip_preserve_draft",
+                error_category="unavailable",
+                model="ignorado_indisponibilidade_llm",
+            )
             return {
                 "resposta_final": _garantir_aviso_institucional(resposta_anterior),
                 "modo_degradado": True,
@@ -1093,6 +1396,12 @@ def agente_reflexion_revisor(state: EstadoSistema) -> dict:
         )
     except Exception as erro:
         if resposta_anterior:
+            _registrar_degradacao(
+                node="reflexion_revisor",
+                degradation_kind="reflexion_skip_preserve_draft",
+                error_category="unavailable",
+                model=f"{mod_analise} + ignorado_indisponibilidade_llm",
+            )
             return {
                 "analise_elegibilidade": analise_dump,
                 "resposta_final": _garantir_aviso_institucional(resposta_anterior),

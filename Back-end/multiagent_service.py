@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import threading
+import time
 import unicodedata
 from pathlib import Path
 
@@ -13,6 +14,18 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from observabilidade import (
+    ExecutionMetricsCollector,
+    bind_metrics_collector,
+    get_request_meta,
+    log_event,
+    reset_metrics_collector,
+    sanitizar_mensagem_erro,
+    sanitizar_traceback,
+    should_include_stacktrace,
+)
+
 lock = threading.Lock()
 
 
@@ -36,18 +49,68 @@ def configured() -> bool:
 
 def execute_pipeline(question: str) -> dict:
     if not configured():
+        log_event(
+            "error",
+            "pipeline_unconfigured",
+            component="Back-end.multiagent_service",
+            level="ERROR",
+            route_template="/api/orientar",
+            http_status=503,
+            error_type="PipelineUnavailable",
+            error_category="unavailable",
+            message_sanitized="PipelineUnavailable: nenhum provedor LLM configurado.",
+        )
         raise PipelineUnavailable('Assistente indisponível. A configuração do serviço precisa ser concluída.')
+    wait_start = time.perf_counter()
     if not lock.acquire(blocking=False):
+        log_event(
+            "application",
+            "pipeline_lock_busy",
+            component="Back-end.multiagent_service",
+            level="WARNING",
+            status="busy",
+        )
         raise PipelineBusy()
+    lock_wait_ms = round((time.perf_counter() - wait_start) * 1000.0, 2)
+    hold_start = time.perf_counter()
+    collector = ExecutionMetricsCollector(lock_wait_ms=lock_wait_ms)
+    token = bind_metrics_collector(collector)
     try:
         from sistema_multiagente.graph import executar_fluxo
         return executar_fluxo(question)
     except PipelineUnavailable:
         raise
     except Exception as error:
+        tb = sanitizar_traceback(error) if should_include_stacktrace() else None
+        log_event(
+            "error",
+            "pipeline_unexpected_error",
+            component="Back-end.multiagent_service",
+            level="ERROR",
+            route_template="/api/orientar",
+            http_status=503,
+            error_type=type(error).__name__,
+            error_category="unexpected",
+            message_sanitized=sanitizar_mensagem_erro(error),
+            traceback_sanitized=tb,
+        )
         # Do not expose provider exceptions, prompts, keys or personal profiles in HTTP errors.
         raise PipelineUnavailable('Não foi possível concluir a orientação agora. Tente novamente em instantes.') from error
     finally:
+        lock_hold_ms = round((time.perf_counter() - hold_start) * 1000.0, 2)
+        collector.lock_hold_ms = lock_hold_ms
+        post_timeout = bool(get_request_meta().get("timed_out"))
+        if post_timeout:
+            log_event(
+                "application",
+                "background_lock_released",
+                component="Back-end.multiagent_service",
+                level="WARNING",
+                lock_hold_ms=lock_hold_ms,
+                post_timeout=True,
+                status="completed_after_timeout",
+            )
+        reset_metrics_collector(token)
         lock.release()
 
 

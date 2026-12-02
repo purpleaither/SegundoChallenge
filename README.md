@@ -434,6 +434,7 @@ Consulte [`sistema_multiagente/README.md`](sistema_multiagente/README.md) para m
 | `VECTOR_DB_PATH` | `Dados-RAG/vetor-v3` *(ou `%LOCALAPPDATA%\AssistenteVirtualDF\vetor-v3` no Windows)* | Caminho persistente do índice ChromaDB. |
 | `RAG_MIN_SIMILARITY` | `0.532` | Limiar experimental de similaridade das rotas RAG determinísticas. |
 | `AUDIO_LIMIT_DB` | `Back-end/data/audio_limits.sqlite3` | Banco SQLite de cota de áudio das rotas `/api/audio/*` e `/api/chat`. |
+| `LOG_LEVEL` / `LOG_DIR` / `LOG_ROTATION_MODE` | `INFO` / `logs/` / `size` | Configuração da camada de observabilidade JSONL (LGPD / RNF05) — veja [`observabilidade/README.md`](observabilidade/README.md). |
 
 ### Frontend e Serviços de Voz
 | Variável | Padrão | Descrição |
@@ -493,6 +494,13 @@ SegundoChallenge/
 │   ├── schemas.py              # EstadoSistema e contratos Pydantic
 │   ├── main.py                 # Ponto de entrada CLI (--debug e modo interativo)
 │   └── test_*.py               # Testes unitários offline de segurança e resiliência
+├── observabilidade/            # Logging estruturado JSONL (LGPD/RNF05) e dashboard HTML/SVG offline
+│   ├── logger.py / privacy.py  # Canais rotacionados, allowlist LGPD e redação de segredos/PII
+│   ├── context.py / middleware.py # Correlação X-Request-ID e middleware ASGI FastAPI
+│   ├── metrics_aggregator.py   # Agregação p50/p95/p99 de Multiagente, RAG, APIs outbound e tokens
+│   ├── report.py               # Gerador de gráficos HTML/SVG offline (+ servidor local --serve)
+│   ├── test_observabilidade.py # Testes automatizados offline de privacidade, logs e gráficos
+│   └── README.md               # Documentação completa de observabilidade e gráficos
 ├── Dados-RAG/                  # Base oficial dos 42 programas + pipeline RAG e testes
 │   ├── programas_sociais_legislacao_links_oficiais.csv
 │   └── RAG/
@@ -533,6 +541,11 @@ python3 -m unittest discover -s Back-end -p "test_*.py" -v
 ### Sistema Multiagente (Guardrail, resposta dupla e resiliência em 4 camadas)
 ```bash
 python3 -m unittest discover -s sistema_multiagente -p "test_*.py" -v
+```
+
+### Observabilidade (LGPD/RNF05, correlação, logs JSONL e gráficos de performance)
+```bash
+python3 -m unittest discover -s observabilidade -p "test_*.py" -v
 ```
 
 ### Frontend (TypeScript + testes de contrato, Markdown seguro, linguagem simples e voz)
@@ -597,6 +610,7 @@ node --experimental-strip-types --test lib/*.test.mjs
 - **Serviço local de leitura em voz alta (TTS / Piper):** [`rag/TTS.md`](rag/TTS.md)
 - **Serviço local de transcrição (STT / faster-whisper):** [`rag/STT.md`](rag/STT.md)
 - **Guia de execução de testes e avaliação RAGAS:** [`Dados-RAG/RAG/testes-automatizados/COMO_EXECUTAR.md`](Dados-RAG/RAG/testes-automatizados/COMO_EXECUTAR.md)
+- **Observabilidade, Logs JSONL (LGPD) e Gráficos de Performance:** [`observabilidade/README.md`](observabilidade/README.md)
 
 ---
 

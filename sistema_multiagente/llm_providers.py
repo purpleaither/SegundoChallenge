@@ -6,33 +6,75 @@ acionados mediante configuração explícita no ambiente) e sanitização rigoro
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 import os
+from pathlib import Path
 import re
+import sys
 from typing import Any, TypeVar
 
 import httpx
 from pydantic import BaseModel
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from observabilidade.privacy import sanitizar_mensagem_erro, sanitizar_url_host
+
 T = TypeVar("T", bound=BaseModel)
 
-_PADROES_SEGREDOS_ERRO: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;\"']+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{12,}"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)([?&](?:key|api_key|token)=)[^&\s\"']+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)(x-goog-api-key\s*[:=]\s*)[^\s,;\"']+"), r"\1[REDACTED]"),
-    (re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}\b"), "[REDACTED_KEY]"),
-    (re.compile(r"\bsk-[0-9A-Za-z\-_]{16,}\b"), "[REDACTED_KEY]"),
+_TELEMETRIA_CHAMADA_VAR: ContextVar[dict[str, Any] | None] = ContextVar(
+    "guia_llm_call_telemetry", default=None
 )
 
 
-def sanitizar_mensagem_erro(erro: Exception, limite: int = 200) -> str:
-    """Formata erro de forma segura, removendo eventuais segredos e limitando o tamanho."""
-    texto = f"{type(erro).__name__}: {erro}"
-    for padrao, substituto in _PADROES_SEGREDOS_ERRO:
-        texto = padrao.sub(substituto, texto)
-    texto = re.sub(r"\s+", " ", texto).strip()
-    return texto[:limite]
+def _int_valido(valor: Any) -> int | None:
+    if isinstance(valor, bool):
+        return None
+    if isinstance(valor, int) and valor >= 0:
+        return valor
+    return None
+
+
+def iniciar_telemetria_chamada() -> tuple[dict[str, Any], Any]:
+    """Abre um dicionário efêmero por tentativa para coletar tokens/status sem alterar contratos."""
+    dados: dict[str, Any] = {}
+    token = _TELEMETRIA_CHAMADA_VAR.set(dados)
+    return dados, token
+
+
+def finalizar_telemetria_chamada(token: Any) -> None:
+    _TELEMETRIA_CHAMADA_VAR.reset(token)
+
+
+def registrar_telemetria_chamada(**kwargs: Any) -> None:
+    atual = _TELEMETRIA_CHAMADA_VAR.get()
+    if atual is not None:
+        for chave, valor in kwargs.items():
+            if valor is not None:
+                atual[chave] = valor
+
+
+def extrair_tokens_gemini(resposta: Any) -> dict[str, Any]:
+    """Extrai usage_metadata do AIMessage LangChain/Gemini de forma segura."""
+    usage = getattr(resposta, "usage_metadata", None)
+    if not isinstance(usage, dict):
+        return {}
+    inp = _int_valido(usage.get("input_tokens"))
+    out = _int_valido(usage.get("output_tokens"))
+    tot = _int_valido(usage.get("total_tokens"))
+    if tot is None and (inp is not None or out is not None):
+        tot = (inp or 0) + (out or 0)
+    if inp is None and out is None and tot is None:
+        return {}
+    return {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "total_tokens": tot,
+        "token_source": "gemini_usage_metadata",
+    }
 
 
 def extrair_texto_resposta(resposta: Any) -> str:
@@ -128,12 +170,30 @@ class ProvedorOllama:
         return base_url, modelo, num_ctx, httpx.Timeout(timeout_total, connect=min(timeout_conexao, timeout_total))
 
     def _post_chat(self, base_url: str, payload: dict[str, Any], timeout: httpx.Timeout) -> dict[str, Any]:
+        registrar_telemetria_chamada(
+            endpoint_logical="ollama:/api/chat",
+            target_host=sanitizar_url_host(base_url),
+            model=f"ollama/{payload.get('model')}" if payload.get("model") else None,
+        )
         with httpx.Client(timeout=timeout) as client:
             resp = client.post(f"{base_url}/api/chat", json=payload)
+            status_code = _int_valido(getattr(resp, "status_code", None))
+            if status_code is not None:
+                registrar_telemetria_chamada(http_status=status_code)
             resp.raise_for_status()
             dados = resp.json()
         if not isinstance(dados, dict):
             raise ValueError("Resposta inválida do Ollama (JSON raiz não é objeto).")
+        inp = _int_valido(dados.get("prompt_eval_count"))
+        out = _int_valido(dados.get("eval_count"))
+        tot = (inp or 0) + (out or 0) if (inp is not None or out is not None) else None
+        registrar_telemetria_chamada(
+            http_status=status_code or 200,
+            input_tokens=inp,
+            output_tokens=out,
+            total_tokens=tot,
+            token_source="ollama_eval_count" if tot is not None else "unavailable",
+        )
         return dados
 
     def invocar_estruturado(
@@ -224,16 +284,37 @@ class ProvedorOpenAICompativel:
         payload: dict[str, Any],
         timeout: httpx.Timeout,
     ) -> dict[str, Any]:
+        registrar_telemetria_chamada(
+            endpoint_logical="openai_compat:/chat/completions",
+            target_host=sanitizar_url_host(base_url),
+            model=f"openai_compat/{payload.get('model')}" if payload.get("model") else None,
+        )
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         with httpx.Client(timeout=timeout) as client:
             resp = client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+            status_code = _int_valido(getattr(resp, "status_code", None))
+            if status_code is not None:
+                registrar_telemetria_chamada(http_status=status_code)
             resp.raise_for_status()
             dados = resp.json()
         if not isinstance(dados, dict):
             raise ValueError("Resposta inválida do provedor OpenAI-compatible.")
+        usage = dados.get("usage") if isinstance(dados.get("usage"), dict) else {}
+        inp = _int_valido(usage.get("prompt_tokens"))
+        out = _int_valido(usage.get("completion_tokens"))
+        tot = _int_valido(usage.get("total_tokens"))
+        if tot is None and (inp is not None or out is not None):
+            tot = (inp or 0) + (out or 0)
+        registrar_telemetria_chamada(
+            http_status=status_code or 200,
+            input_tokens=inp,
+            output_tokens=out,
+            total_tokens=tot,
+            token_source="openai_usage" if tot is not None else "unavailable",
+        )
         return dados
 
     @staticmethod
@@ -279,6 +360,7 @@ class ProvedorOpenAICompativel:
             # Alguns provedores/modelos OpenAI-compat não aceitam json_schema e exigem json_object.
             if erro.response is None or erro.response.status_code not in (400, 422):
                 raise
+            registrar_telemetria_chamada(response_format_fallback=True)
             instrucao_json = (
                 f"{prompt_sistema}\n\n"
                 "Responda EXCLUSIVAMENTE com um objeto JSON válido aderente ao esquema abaixo:\n"

@@ -40,9 +40,13 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       LLM_FALLBACK_ORDER: ${LLM_FALLBACK_ORDER:-}
       OLLAMA_LLM_MODEL: ${OLLAMA_LLM_MODEL:-qwen2.5:7b}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_ROTATION_MODE: ${LOG_ROTATION_MODE:-size}
+      LOG_CLIENT_IP_MODE: ${LOG_CLIENT_IP_MODE:-omit}
     volumes:
       - chroma-v3:/app/index
       - backend-data:/app/data
+      - backend-logs:/app/logs
     ports:
       - "8000:8000"
     depends_on:
@@ -88,3 +92,4 @@ volumes:
   ollama:
   chroma-v3:
   backend-data:
+  backend-logs:
