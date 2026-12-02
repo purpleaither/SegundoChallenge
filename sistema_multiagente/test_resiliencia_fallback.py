@@ -749,7 +749,7 @@ class Camadas3e4DegradacaoPipelineTests(unittest.TestCase):
         self.assertTrue(estado["modo_degradado"])
         self.assertIn("Bolsa Família", estado["resposta_final"])
         self.assertNotIn("Programa Inelegível Teste", estado["resposta_final"])
-        self.assertIn("Lei nº 14.601/2023", estado["resposta_final"])
+        self.assertNotIn("Lei nº 14.601/2023", estado["resposta_final"])
         self.assertIn("**Próximos passos práticos**", estado["resposta_final"])
         self.assertIn(agents.AVISO_INSTITUCIONAL, estado["resposta_final"])
 
@@ -782,7 +782,8 @@ class Camadas3e4DegradacaoPipelineTests(unittest.TestCase):
             estado_analista = graph.executar_fluxo("Estou desempregada com 2 filhos")
 
         self.assertEqual(estado_analista["status_api"], STATUS_DEGRADADO)
-        self.assertIn("sem afirmação de direito ou elegibilidade", estado_analista["resposta_final"])
+        self.assertIn("Separei alguns programas do governo federal", estado_analista["resposta_final"])
+        self.assertNotIn("modo informativo simplificado", estado_analista["resposta_final"])
         self.assertIn("Bolsa Família", estado_analista["resposta_final"])
         self.assertIn(agents.AVISO_INSTITUCIONAL, estado_analista["resposta_final"])
 
@@ -821,7 +822,7 @@ class Camadas3e4DegradacaoPipelineTests(unittest.TestCase):
             estado_com = graph.executar_fluxo("Estou desempregada com 2 filhos")
 
         self.assertEqual(estado_com["status_api"], STATUS_DEGRADADO)
-        self.assertIn("resumo da análise já realizada", estado_com["resposta_final"])
+        self.assertIn("Separei os programas que mais combinam", estado_com["resposta_final"])
         self.assertIn("confirmar CadÚnico", estado_com["resposta_final"])
         self.assertIn(agents.AVISO_INSTITUCIONAL, estado_com["resposta_final"])
 
@@ -831,7 +832,7 @@ class Camadas3e4DegradacaoPipelineTests(unittest.TestCase):
             analise_elegibilidade=None,
             aviso_institucional=agents.AVISO_INSTITUCIONAL,
         )
-        self.assertIn("não encontrei fichas suficientemente próximas", texto)
+        self.assertIn("não encontrei um programa federal que", texto)
         self.assertIn("**Próximos passos práticos**", texto)
         self.assertIn(agents.AVISO_INSTITUCIONAL, texto)
 
@@ -849,9 +850,9 @@ class Camadas3e4DegradacaoPipelineTests(unittest.TestCase):
         mock_rag.assert_called_once()
         self.assertEqual(estado["status_api"], STATUS_DEGRADADO)
         self.assertTrue(estado["modo_degradado"])
-        self.assertIn("modo informativo simplificado", estado["resposta_final"])
+        self.assertNotIn("modo informativo simplificado", estado["resposta_final"])
         self.assertIn("Bolsa Família", estado["resposta_final"])
-        self.assertIn("Lei nº 14.601/2023", estado["resposta_final"])
+        self.assertNotIn("Lei nº 14.601/2023", estado["resposta_final"])
         self.assertIn("**Próximos passos práticos**", estado["resposta_final"])
         self.assertIn(agents.AVISO_INSTITUCIONAL, estado["resposta_final"])
 
@@ -952,30 +953,37 @@ class Camadas3e4DegradacaoPipelineTests(unittest.TestCase):
             aviso_institucional=agents.AVISO_INSTITUCIONAL,
         )
 
-        # Preserva todas as informações essenciais e legais
+        # Preserva as informações essenciais, em tom humano
         for trecho in (
-            "modo informativo simplificado",
-            "sem afirmação de direito ou elegibilidade",
+            "Separei alguns programas do governo federal",
             "Bolsa Família",
             "MDS",
-            "Lei nº 14.601/2023",
-            "Decreto nº 12.064/2024",
             "Tarifa Social de Energia Elétrica",
             "Luz do Povo",
-            "ANEEL",
             "meio salário mínimo",
             "indígenas ou quilombolas",
-            "Lei nº 15.235/2025",
             "**Próximos passos práticos**",
             agents.AVISO_INSTITUCIONAL,
         ):
             self.assertIn(trecho, texto)
 
+        # Não expõe números de leis nem jargão interno da base
+        for trecho in (
+            "Base legal",
+            "modo informativo simplificado",
+            "Lei nº",
+            "Decreto nº",
+            "Resolução Normativa",
+            "base resumida",
+            "Critérios não detalhados",
+        ):
+            self.assertNotIn(trecho, texto)
+
         # Mantém formato compacto (1 bullet por programa, sem subtítulos longos, sem URLs cruas nem repetição de transparência)
         self.assertNotIn("### ", texto)
         self.assertNotIn("https://", texto)
         self.assertNotIn("Transparência documental:", texto)
-        self.assertEqual(texto.count("confirme as regras completas no CRAS"), 1)
+        self.assertEqual(texto.count("só podem ser confirmados no CRAS"), 1)
 
     def test_regras_comunicador_orientam_concisao_preservando_ancoragem_e_p02(self) -> None:
         regras = agents.REGRAS_COMUNICACAO_P02
@@ -984,6 +992,8 @@ class Camadas3e4DegradacaoPipelineTests(unittest.TestCase):
         self.assertIn("sem colar URLs longas", regras)
         self.assertIn("**Próximos passos práticos**", regras)
         self.assertIn(agents.AVISO_INSTITUCIONAL, regras)
+        self.assertIn("NÃO cite números de leis", regras)
+        self.assertNotIn("*Base legal:", regras)
 
 
 if __name__ == "__main__":

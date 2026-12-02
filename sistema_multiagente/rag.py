@@ -523,9 +523,9 @@ def executar_buscas_rewoo(
 
 
 _ROTULOS_STATUS_ELEGIBILIDADE: dict[str, str] = {
-    "elegivel": "Compatível com o relato (confirmar no órgão)",
-    "potencialmente_elegivel": "Pode se aplicar (requer confirmação)",
-    "criterio_nao_especificado_na_base": "Relacionado ao relato (critérios parciais na base)",
+    "elegivel": "Combina com o que você contou",
+    "potencialmente_elegivel": "Pode se aplicar ao seu caso",
+    "criterio_nao_especificado_na_base": "Pode ter a ver com a sua situação",
 }
 
 _PROXIMOS_PASSOS_PADRAO = (
@@ -625,15 +625,6 @@ def _combinar_publico_e_criterios(publico: str, criterios: str) -> tuple[str, bo
     return f"{publico_ok}. Critérios: {_minuscula_inicial(criterios_ok)}", False
 
 
-def _formatar_legislacao_compacta(ficha: dict[str, str]) -> str:
-    partes = [
-        _limpar_ponto_final(ficha[campo])
-        for campo in ("legislacao_base", "regulamentacao", "atualizacao_recente")
-        if _valor_informativo(ficha.get(campo, ""))
-    ]
-    return "; ".join(dict.fromkeys(p for p in partes if p))
-
-
 def _extrair_linha_prefixo(linhas: list[str], prefixo: str) -> str:
     for linha in linhas:
         if linha.startswith(prefixo):
@@ -704,8 +695,8 @@ def compor_resposta_deterministica_rag(
 
     if programas_avaliados:
         blocos.append(
-            "Estamos no **modo informativo simplificado**: segue direto o resumo da análise já realizada "
-            "com base nos documentos oficiais."
+            "Obrigado por contar um pouco da sua situação. Separei os programas que mais combinam "
+            "com o que você relatou:"
         )
         resumo_parecer = str((analise_elegibilidade or {}).get("resumo_parecer") or "").strip()
         if resumo_parecer:
@@ -722,27 +713,21 @@ def compor_resposta_deterministica_rag(
             partes_item = [f"*{rotulo_status}*"]
             atendidos = [_limpar_ponto_final(str(c)) for c in (item.get("criterios_atendidos") or []) if str(c).strip()]
             if atendidos:
-                partes_item.append(f"Atende: {'; '.join(atendidos)}")
+                partes_item.append(f"Pelo que você contou: {'; '.join(atendidos)}")
             pendentes = [
                 _limpar_ponto_final(str(c))
                 for c in (item.get("criterios_pendentes_ou_impeditivos") or [])
                 if str(c).strip()
             ]
             if pendentes:
-                partes_item.append(f"Confirmar: {'; '.join(pendentes)}")
-            obs = _limpar_ponto_final(str(item.get("observacoes_documentais") or ""))
-            if _valor_informativo(obs) and obs.casefold() not in "; ".join(pendentes).casefold():
-                partes_item.append(f"Obs.: {obs}")
-            base_legal = _limpar_ponto_final(str(item.get("base_legal") or ""))
-            if _valor_informativo(base_legal):
-                partes_item.append(f"*Base legal:* {base_legal}")
+                partes_item.append(f"Ainda precisa confirmar: {'; '.join(pendentes)}")
             itens_lista.append(f"{cabecalho} — {'. '.join(partes_item)}.")
 
         blocos.append("\n".join(itens_lista))
     elif docs:
         blocos.append(
-            "Estamos no **modo informativo simplificado** (sem afirmação de direito ou elegibilidade). "
-            "Estes são os programas oficiais mais ligados ao que você contou:"
+            "Obrigado por contar um pouco da sua situação. Separei alguns programas do governo federal "
+            "que podem ajudar no seu caso:"
         )
         itens_lista = []
         ha_criterio_parcial_ou_nao_especificado = False
@@ -783,13 +768,6 @@ def compor_resposta_deterministica_rag(
             elif resumo_criterios:
                 partes_corpo.append(resumo_criterios)
 
-            if criterios_nao_especificados:
-                partes_corpo.append("Critérios não detalhados na base resumida")
-
-            legislacao = _formatar_legislacao_compacta(ficha)
-            if legislacao:
-                partes_corpo.append(f"*Base legal:* {legislacao}")
-
             if partes_corpo:
                 itens_lista.append(f"- {titulo} — {'. '.join(partes_corpo)}.")
             else:
@@ -798,14 +776,15 @@ def compor_resposta_deterministica_rag(
         blocos.append("\n".join(itens_lista))
         if ha_criterio_parcial_ou_nao_especificado:
             blocos.append(
-                "*Os critérios acima são parciais ou não detalhados na base resumida — confirme as regras "
-                "completas no CRAS ou no órgão responsável.*"
+                "*Alguns detalhes, como as regras completas de cada programa, só podem ser confirmados no CRAS "
+                "ou no órgão responsável — lá a equipe avalia o seu caso com calma.*"
             )
     else:
         blocos.append(
-            "Estamos no **modo informativo simplificado**: consultei a base oficial de programas federais, "
-            "mas não encontrei fichas suficientemente próximas do que você contou. Isso não significa que você "
-            "não tenha direito a algum benefício — procure o CRAS para uma avaliação completa."
+            "Obrigado por contar um pouco da sua situação. Desta vez não encontrei um programa federal que "
+            "combine claramente com o que você relatou. "
+            "Isso não quer dizer que você não tenha direito a algum benefício — no CRAS a equipe pode "
+            "olhar o seu caso com mais cuidado."
         )
 
     blocos.append(_PROXIMOS_PASSOS_PADRAO)
