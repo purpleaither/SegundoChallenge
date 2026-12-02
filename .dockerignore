@@ -10,5 +10,6 @@ rag/voices
 rag/models-stt
 Dados-RAG/vetor-v3
 Back-end/data
+logs
 **/.env
 **/.env.*
