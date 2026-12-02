@@ -56,6 +56,13 @@ pode retornar `status=erro_api` com HTTP 200 quando existe uma saída estruturad
 preservando a mensagem de apoio; isso não é apresentado como sucesso na interface.
 Não há fallback silencioso para texto fixo, outro modelo local ou resposta simulada.
 
+## Observabilidade e Logs (LGPD / RNF05)
+
+A API mantém `--no-access-log` no Uvicorn e utiliza a camada estruturada em
+[`observabilidade/`](../observabilidade/README.md) para emitir logs JSONL sem PII
+(`access`, `application`, `error`, `performance` e `audit`), propagando `X-Request-ID`
+de ponta a ponta e gerando gráficos offline de performance (`python3 -m observabilidade.report`).
+
 ## Validação e limites
 
 - 13 testes originais do multiagente passaram sem chamadas ao Gemini.
