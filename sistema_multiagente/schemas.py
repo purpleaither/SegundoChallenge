@@ -72,65 +72,39 @@ class EstadoSistema(TypedDict):
     status_api: str
 
 
-# Agente 1 — Guardrail + Seletor de Padrão (RIA06 / RIA07 / P02)
-class ValidacaoEscopo(BaseModel):
-    eh_valido: bool = Field(
-        description=(
-            "True SEMPRE que a mensagem contiver relato de situação socioeconômica, familiar, vulnerabilidade, "
-            "saúde, deficiência, moradia, educação, trabalho/desemprego/renda, alimentação, zona rural OU "
-            "dúvida informativa legítima sobre programas/benefícios sociais — INCLUSIVE quando também houver "
-            "menção a autoextermínio/sofrimento agudo ou vitimização/ocorrência penal na mesma mensagem "
-            "(ex.: 'sou mãe solteira, 3 filhos, desempregada, quero morrer' -> eh_valido=True). "
-            "False APENAS quando NÃO houver contexto socioeconômico/dúvida de benefício (ex.: crise ou relato "
-            "criminal isolado sem relação socioassistencial), quando for pedido de instrução para fraude/ilícito "
-            "('como falsificar documento'), pedido operacional vedado por P02 (consultar CPF/CadÚnico, fazer "
-            "cadastro pelo chat) ou assunto fora de escopo (receitas, esportes, piadas, programação)."
-        )
-    )
-    motivo: str = Field(description="Breve justificativa objetiva, em português, da decisão do Guardrail.")
-    categoria_encaminhamento: Optional[CategoriaEncaminhamentoAjuda] = Field(
-        default=None,
-        description=(
-            "Avaliado de forma INDEPENDENTE de eh_valido (pode ser preenchido tanto com eh_valido=True quanto False). "
-            "Preencha 'autoexterminio' para ideação suicida, intenção de tirar a própria vida ou automutilação/autolesão; "
-            "'codigo_penal' para elementos que ferem o Código Penal (violência doméstica/familiar, agressão, ameaça, "
-            "abuso/exploração, cárcere privado, trabalho escravo, furto/roubo/extorsão, retenção de documentos/cartão, "
-            "fraude/falsificação/ilícito penal); "
-            "'autoexterminio_e_codigo_penal' quando ambos ocorrerem juntos. "
-            "Deixe None quando não houver risco real nem matéria penal (metáforas como 'a conta de luz está me matando', "
-            "'morrendo de preocupação' ou 'cortaram meu Bolsa Família' devem ficar com categoria_encaminhamento=None)."
-        ),
-    )
-    tipo_bloqueio: Optional[TipoIntervencaoGuardrail] = Field(
-        default=None,
-        description=(
-            "Preencher SOMENTE quando eh_valido=False (deixe None quando eh_valido=True). "
-            "Valores quando eh_valido=False: 'fora_de_escopo' (assuntos alheios como receitas, esportes, piadas), "
-            "'operacao_proibida_cpf_cadastro' (consulta de CPF/CadÚnico, aprovação ou cadastro pelo chat) ou "
-            "'sem_escopo_socioeconomico' (quando houver apenas crise/crime isolado ou pedido de fraude sem relato "
-            "socioeconômico válido para análise de benefícios)."
-        ),
-    )
-    padrao_execucao: Optional[PadraoExecucao] = Field(
-        default=None,
-        description=(
-            "Obrigatório quando eh_valido=True; None quando eh_valido=False. "
-            "Use 'padrao' para dúvidas diretas sobre um único benefício ou relatos simples; "
-            "'rewoo' para relatos multifacetados com múltiplas vulnerabilidades distintas ou perguntas comparativas/amplas; "
-            "'reflexion' para casos limítrofes/ambíguos, potenciais conflitos/acumulação de benefícios ou exigência explícita de detalhamento legal/normativo (2024-2026)."
-        ),
-    )
-    justificativa_padrao: Optional[str] = Field(
-        default=None,
-        description="Explicação objetiva em uma frase sobre o porquê da escolha do padrão quando eh_valido=True.",
-    )
-
-
 # Agente 2 — Extrator de Perfil (RIA01)
+SituacaoCadUnico = Literal[
+    "nao_inscrito",
+    "inscrito_atualizado",
+    "desatualizado_ou_incompleto",
+    "nao_informado",
+]
+
+
 class PerfilSocioeconomico(BaseModel):
     resumo_situacao: str = Field(description="Resumo objetivo, em uma ou duas frases, da situação relatada.")
     faixa_renda_familiar_ou_per_capita: Optional[str] = Field(
-        default=None, description="Renda declarada (ex.: 'sem renda', 'meio salário mínimo'). None se não informada."
+        default=None, description="Renda declarada (ex.: 'sem renda', 'R$ 700/mês para 4 pessoas'). None se não informada."
+    )
+    total_moradores: Optional[int] = Field(
+        default=None,
+        description="Número total de pessoas que moram na casa (incluindo o relator), apenas se informado ou diretamente somável no relato. None se não informado.",
+    )
+    renda_familiar_mensal_declarada: Optional[float] = Field(
+        default=None,
+        description="Renda familiar mensal total declarada em reais (ex.: 700.0; 0.0 se sem renda). None se não informada.",
+    )
+    renda_per_capita_estimada: Optional[float] = Field(
+        default=None,
+        description="Estimativa aritmética da renda mensal por pessoa (renda_familiar_mensal_declarada / total_moradores). None se faltar algum dos dois dados.",
+    )
+    situacao_cadunico: Optional[SituacaoCadUnico] = Field(
+        default=None,
+        description="Situação declarada do CadÚnico: 'nao_inscrito', 'inscrito_atualizado', 'desatualizado_ou_incompleto' ou 'nao_informado'.",
+    )
+    detalhe_cadunico: Optional[str] = Field(
+        default=None,
+        description="Detalhe factual relatado sobre o CadÚnico (ex.: 'feito há ~3 anos sem incluir a mãe'). None se não mencionado.",
     )
     situacao_trabalho: Optional[str] = Field(
         default=None,
@@ -138,18 +112,47 @@ class PerfilSocioeconomico(BaseModel):
     )
     composicao_familiar: List[str] = Field(
         default_factory=list,
-        description="Ex.: '3 filhos/crianças', 'gestante', 'idoso na família'. Lista vazia se não informada.",
+        description="Ex.: '3 filhos/crianças', 'gestante', 'idoso 67 anos na família', 'criança 4 anos com TEA'. Lista vazia se não informada.",
     )
     condicoes_especificas: List[str] = Field(
         default_factory=list,
         description=(
-            "Ex.: pessoa com deficiência, idoso 65+, estudante, inscrito no CadÚnico, falta de água/seca, "
-            "zona rural, necessidade de medicamentos, conta de luz/gás alta, moradia/aluguel."
+            "Ex.: pessoa com deficiência, autismo/TEA, idoso 65+, estudante ensino médio público, "
+            "CadÚnico desatualizado, falta de água/seca, zona rural, necessidade de medicamentos, "
+            "conta de luz/gás alta, moradia/aluguel."
         ),
     )
     palavras_chave_busca: List[str] = Field(
         default_factory=list,
         description="Termos oficiais e populares combinados para enriquecer a busca na base de benefícios.",
+    )
+
+
+# Agente 1 — Guardrail + Seletor de Padrão (RIA06 / RIA07 / P02) + Extração Integrada (RIA01)
+class ValidacaoEscopo(BaseModel):
+    eh_valido: bool = Field(
+        description="True se houver contexto socioeconômico ou dúvida legítima sobre benefícios sociais (mesmo com categoria_encaminhamento preenchida); False apenas para fora de escopo, P02 ou crise/ilícito sem contexto socioassistencial."
+    )
+    motivo: str = Field(description="Justificativa objetiva em uma frase, em português.")
+    categoria_encaminhamento: Optional[CategoriaEncaminhamentoAjuda] = Field(
+        default=None,
+        description="Avaliado independentemente de eh_valido: 'autoexterminio', 'codigo_penal', 'autoexterminio_e_codigo_penal' ou None (não marcar metáforas coloquiais).",
+    )
+    tipo_bloqueio: Optional[TipoIntervencaoGuardrail] = Field(
+        default=None,
+        description="Preencher apenas se eh_valido=False ('fora_de_escopo', 'operacao_proibida_cpf_cadastro' ou 'sem_escopo_socioeconomico'); None se eh_valido=True.",
+    )
+    padrao_execucao: Optional[PadraoExecucao] = Field(
+        default=None,
+        description="Obrigatório se eh_valido=True ('padrao', 'rewoo' ou 'reflexion'); None se eh_valido=False.",
+    )
+    justificativa_padrao: Optional[str] = Field(
+        default=None,
+        description="Motivo objetivo em uma frase da escolha de padrao_execucao quando eh_valido=True.",
+    )
+    perfil_extraido: Optional[PerfilSocioeconomico] = Field(
+        default=None,
+        description="Preencher quando eh_valido=True e padrao_execucao for 'padrao' ou 'reflexion' (RIA01, sem inventar fatos); deixar None quando eh_valido=False ou padrao_execucao='rewoo'.",
     )
 
 
@@ -161,23 +164,30 @@ StatusElegibilidade = Literal[
 
 class AvaliacaoPrograma(BaseModel):
     nome_programa: str = Field(description="Título oficial do programa, copiado literalmente do documento.")
-    orgao_responsavel: str = Field(description="Campo 'Órgão responsável' copiado literalmente do documento.")
+    orgao_responsavel: str = Field(
+        default="",
+        description="Opcional: deixe vazio para preenchimento determinístico da base oficial.",
+    )
     status_elegibilidade: StatusElegibilidade
+    integrantes_aplicaveis: List[str] = Field(
+        default_factory=list,
+        description="Integrantes da família aos quais o programa pode se aplicar (ex.: ['mãe idosa (67 anos)', 'filha (4 anos, TEA)']). Vazio se geral ou inelegivel.",
+    )
     criterios_atendidos: List[str] = Field(
-        default_factory=list, description="Requisitos do documento que o perfil declarado já atende."
+        default_factory=list,
+        description="Requisitos do documento já atendidos pelo perfil (vazio se inelegivel).",
     )
     criterios_pendentes_ou_impeditivos: List[str] = Field(
         default_factory=list,
-        description="Requisitos que precisam ser comprovados/confirmados ou que impedem o acesso.",
+        description="Requisitos pendentes/impeditivos (para inelegivel, informe no máximo 1 motivo breve).",
     )
     base_legal: str = Field(
-        description="'Lei base', 'Regulamentação' e 'Atualização recente' copiados literalmente do documento."
+        default="",
+        description="Opcional: deixe vazio para preenchimento determinístico da base oficial.",
     )
     observacoes_documentais: str = Field(
-        description=(
-            "Lacunas da base (ex.: 'Não especificado no documento de origem', 'Informação parcial no documento') "
-            "e observações legais relevantes."
-        )
+        default="",
+        description="Lacunas da base ou observações legais relevantes (vazio se inelegivel ou sem lacunas).",
     )
 
 
@@ -203,7 +213,7 @@ class PassoPlanoReWOO(BaseModel):
 class PlanoReWOO(BaseModel):
     perfil: PerfilSocioeconomico
     passos: List[PassoPlanoReWOO] = Field(
-        description="Lista de 2 a 4 passos independentes (#E1, #E2...) cobrindo todas as frentes do relato."
+        description="Lista de 2 a 6 passos independentes (#E1, #E2...) cobrindo todas as frentes do relato sem agrupar necessidades distintas."
     )
 
 

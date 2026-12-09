@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -45,9 +46,14 @@ def main() -> int:
         source_chunks = build_official_source_chunks(rows)
         chunks = program_chunks + source_chunks
         embeddings: list[list[float]] = []
+        raw_ingest_timeout = os.environ.get("OLLAMA_INGEST_TIMEOUT", "120").strip()
+        try:
+            ingest_timeout = max(15.0, float(raw_ingest_timeout))
+        except ValueError:
+            ingest_timeout = 120.0
         for offset in range(0, len(chunks), 32):
             batch = chunks[offset : offset + 32]
-            embeddings.extend(embed_texts([chunk.text for chunk in batch]))
+            embeddings.extend(embed_texts([chunk.text for chunk in batch], timeout=ingest_timeout))
 
         knowledge_base = KnowledgeBase()
         try:

@@ -24,3 +24,9 @@ test('renders natural-language Markdown and separate support without executable 
  assert.ok(html.includes('<strong>Bolsa Família</strong>'));assert.ok(html.includes('<h2>Orientação</h2>'));assert.ok(html.includes('<ol>'));assert.ok(html.includes('aria-label="Orientação adicional de apoio"'));
  assert.equal((html.match(/Procure atendimento presencial\./g)||[]).length,1);assert.ok(!html.includes('<script'));assert.ok(!html.includes('href="javascript:'));
 });
+test('renders notice without degraded-mode badge above the bubble',()=>{
+ const html=renderToStaticMarkup(React.createElement(Message,{text:'Separei alguns programas.',programas:[],notice:'Atendimento em modo simplificado.'}));
+ assert.ok(!html.includes('degraded-badge'));
+ assert.ok(!html.includes('Orientação em modo simplificado'));
+ assert.ok(html.includes('Atendimento em modo simplificado.'));
+});

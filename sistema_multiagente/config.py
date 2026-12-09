@@ -90,26 +90,34 @@ TIER_ANALITICO = "analitico"
 CONFIG_TIERS: dict[str, dict] = {
     TIER_RAPIDO: {
         "descricao": "Classificação rápida de escopo/roteamento e extração estruturada",
-        "modelo_principal": "gemini-3.1-flash-lite",
-        "fallbacks": ("gemini-3.5-flash-lite", "gemini-4-hydrogen"),
+        "modelo_principal": "gemini-3.5-flash-lite",
+        "fallbacks": ("gemini-3.1-flash-lite", "gemini-4-hydrogen"),
         "temperature": 0.0,
-        "timeout": 45,
+        "timeout": 20,
+        "thinking_level": "minimal",
+        "max_output_tokens": 1536,
     },
     TIER_EQUILIBRADO: {
         "descricao": "Planejamento de subconsultas, comunicação acessível e revisão guiada",
         "modelo_principal": "gemini-3.5-flash-lite",
         "fallbacks": ("gemini-3.1-flash-lite", "gemini-4-hydrogen"),
         "temperature": 0.0,
-        "timeout": 60,
+        "timeout": 25,
+        "thinking_level": "minimal",
+        "max_output_tokens": 2048,
     },
     TIER_ANALITICO: {
         "descricao": "Raciocínio estrito de elegibilidade (RIA02), síntese ReWOO e crítica Reflexion",
         "modelo_principal": "gemini-4-hydrogen",
         "fallbacks": ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"),
         "temperature": 0.0,
-        "timeout": 75,
+        "timeout": 30,
+        "thinking_level": "low",
+        "max_output_tokens": 3072,
     },
 }
+
+_NIVEIS_THINKING_VALIDOS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 
 TIER_POR_AGENTE: dict[str, str] = {
     "guardrail": TIER_RAPIDO,
@@ -315,7 +323,9 @@ class _CircuitBreakerLLM:
             )
 
 
-_CACHE_LLMS: dict[tuple[str, float, int], ChatGoogleGenerativeAI] = {}
+_CACHE_LLMS: dict[
+    tuple[str, float, int, str | None, int | None, int | None], ChatGoogleGenerativeAI
+] = {}
 _CIRCUIT_BREAKER = _CircuitBreakerLLM()
 
 
@@ -400,20 +410,112 @@ def _obter_chave_gemini() -> str:
     return ""
 
 
-def obter_llm(nome_modelo: str, temperature: float = 0.0, timeout: int = 30) -> ChatGoogleGenerativeAI:
+def _obter_perfil_modelo_gemini(nome_modelo: str) -> dict[str, Any] | None:
+    """Consulta metadados de capacidade do modelo no registro do langchain-google-genai."""
+    try:
+        from langchain_google_genai.data import _profiles
+
+        profiles = getattr(_profiles, "_PROFILES", None)
+        if isinstance(profiles, dict):
+            perfil = profiles.get(nome_modelo)
+            if isinstance(perfil, dict):
+                return perfil
+    except Exception:
+        pass
+    return None
+
+
+def _normalizar_thinking_level_para_modelo(
+    nome_modelo: str,
+    thinking_level: str | None,
+) -> str | None:
+    """Ajusta thinking_level ao conjunto suportado pelo modelo (ex.: minimal -> low no gemini-4-hydrogen)."""
+    if not thinking_level:
+        return None
+    nivel = thinking_level.strip().lower()
+    if nivel in ("", "none", "default", "off") or nivel not in _NIVEIS_THINKING_VALIDOS:
+        return None
+
+    perfil = _obter_perfil_modelo_gemini(nome_modelo)
+    if perfil is not None:
+        suportados = perfil.get("reasoning_effort_levels")
+        if suportados is None:
+            return None
+        if isinstance(suportados, (list, tuple)) and suportados and nivel not in suportados:
+            if nivel == "minimal" and "low" in suportados:
+                return "low"
+            if nivel == "xhigh" and "high" in suportados:
+                return "high"
+            return str(suportados[0])
+    return nivel
+
+
+def _resolver_opcoes_geracao_tier(tier: str) -> tuple[str | None, int | None, int | None]:
+    """Resolve (thinking_level, thinking_budget, max_output_tokens) do tier com suporte a overrides por env."""
+    cfg = CONFIG_TIERS[tier]
+    sufixo = tier.upper()
+
+    bruto_level = os.getenv(f"LLM_THINKING_LEVEL_{sufixo}", "").strip()
+    if bruto_level:
+        thinking_level = None if bruto_level.lower() in ("none", "default", "off") else bruto_level.lower()
+    else:
+        thinking_level = cfg.get("thinking_level")
+
+    thinking_budget: int | None = None
+    bruto_budget = os.getenv(f"LLM_THINKING_BUDGET_{sufixo}", "").strip()
+    if bruto_budget:
+        try:
+            thinking_budget = max(-1, int(bruto_budget))
+        except ValueError:
+            thinking_budget = None
+
+    max_tokens_default = cfg.get("max_output_tokens")
+    bruto_max_tokens = os.getenv(f"LLM_MAX_OUTPUT_TOKENS_{sufixo}", "").strip()
+    if bruto_max_tokens:
+        if bruto_max_tokens.lower() in ("0", "none", "default", "off"):
+            max_output_tokens: int | None = None
+        else:
+            try:
+                max_output_tokens = max(128, int(bruto_max_tokens))
+            except ValueError:
+                max_output_tokens = int(max_tokens_default) if max_tokens_default is not None else None
+    else:
+        max_output_tokens = int(max_tokens_default) if max_tokens_default is not None else None
+
+    return thinking_level, thinking_budget, max_output_tokens
+
+
+def obter_llm(
+    nome_modelo: str,
+    temperature: float = 0.0,
+    timeout: int = 30,
+    *,
+    thinking_level: str | None = None,
+    thinking_budget: int | None = None,
+    max_output_tokens: int | None = None,
+) -> ChatGoogleGenerativeAI:
     """Retorna instância cacheada do ChatGoogleGenerativeAI (max_retries=1 para controle via tenacity)."""
     if not _obter_chave_gemini():
         raise ValueError("GOOGLE_API_KEY (ou GEMINI_API_KEY) não configurada no ambiente/.env.")
-    chave = (nome_modelo, temperature, timeout)
+    nivel_efetivo = _normalizar_thinking_level_para_modelo(nome_modelo, thinking_level)
+    budget_efetivo = thinking_budget if nivel_efetivo is None else None
+    chave = (nome_modelo, temperature, timeout, nivel_efetivo, budget_efetivo, max_output_tokens)
     if chave not in _CACHE_LLMS:
         # Em langchain-google-genai 4.5+, max_retries=1 mapeia para HttpRetryOptions(attempts=1),
         # evitando retries ocultos duplicados dentro do SDK e deixando o backoff sob controle explícito.
-        _CACHE_LLMS[chave] = ChatGoogleGenerativeAI(
-            model=nome_modelo,
-            temperature=temperature,
-            max_retries=1,
-            timeout=timeout,
-        )
+        kwargs: dict[str, Any] = {
+            "model": nome_modelo,
+            "temperature": temperature,
+            "max_retries": 1,
+            "timeout": timeout,
+        }
+        if nivel_efetivo is not None:
+            kwargs["thinking_level"] = nivel_efetivo
+        elif budget_efetivo is not None:
+            kwargs["thinking_budget"] = budget_efetivo
+        if max_output_tokens is not None:
+            kwargs["max_output_tokens"] = max_output_tokens
+        _CACHE_LLMS[chave] = ChatGoogleGenerativeAI(**kwargs)
     return _CACHE_LLMS[chave]
 
 
@@ -863,8 +965,18 @@ def invocar_estruturado(
     """Invoca o LLM escalado para `agente` com saída estruturada Pydantic, retry e fallback."""
     mensagens = [SystemMessage(content=prompt_sistema), HumanMessage(content=prompt_usuario)]
 
+    tier_agente = TIER_POR_AGENTE.get(agente, TIER_EQUILIBRADO)
+    thinking_level, thinking_budget, max_output_tokens = _resolver_opcoes_geracao_tier(tier_agente)
+
     def _chamar_gemini(nome_modelo: str, temperatura: float, timeout: int) -> T:
-        modelo = obter_llm(nome_modelo, temperature=temperatura, timeout=timeout)
+        modelo = obter_llm(
+            nome_modelo,
+            temperature=temperatura,
+            timeout=timeout,
+            thinking_level=thinking_level,
+            thinking_budget=thinking_budget,
+            max_output_tokens=max_output_tokens,
+        )
         if isinstance(modelo, ChatGoogleGenerativeAI):
             bruto = modelo.with_structured_output(schema, include_raw=True).invoke(mensagens)
             if isinstance(bruto, dict):
@@ -911,8 +1023,18 @@ def invocar_texto(
     """Invoca o LLM escalado para `agente` retornando `(texto_gerado, nome_modelo_utilizado)`."""
     mensagens = [SystemMessage(content=prompt_sistema), HumanMessage(content=prompt_usuario)]
 
+    tier_agente = TIER_POR_AGENTE.get(agente, TIER_EQUILIBRADO)
+    thinking_level, thinking_budget, max_output_tokens = _resolver_opcoes_geracao_tier(tier_agente)
+
     def _chamar_gemini(nome_modelo: str, temperatura: float, timeout: int) -> str:
-        modelo = obter_llm(nome_modelo, temperature=temperatura, timeout=timeout)
+        modelo = obter_llm(
+            nome_modelo,
+            temperature=temperatura,
+            timeout=timeout,
+            thinking_level=thinking_level,
+            thinking_budget=thinking_budget,
+            max_output_tokens=max_output_tokens,
+        )
         resposta = modelo.invoke(mensagens)
         tokens = extrair_tokens_gemini(resposta)
         if tokens:

@@ -193,7 +193,7 @@ class HttpAndPipelineObservabilityTests(unittest.TestCase):
         self.assertNotIn("MDS", json.dumps(access[0]))
 
         # 3. ValidationError (422) não vaza texto/CPF do cidadão em nenhum arquivo de log
-        relato_proibido = "CPF 123.456.789-00 relato-ultra-confidencial-cidadao " + ("x" * 1050)
+        relato_proibido = "CPF 123.456.789-00 relato-ultra-confidencial-cidadao " + ("x" * 2050)
         resp_422 = self.client.post("/api/orientar", json={"question": relato_proibido})
         self.assertEqual(resp_422.status_code, 422)
         erros = _read_jsonl(self.log_dir / "error.jsonl")
@@ -423,6 +423,33 @@ class HttpAndPipelineObservabilityTests(unittest.TestCase):
         self.assertEqual(perf_rag[0]["fallback_reason"], "index_missing")
         self.assertAlmostEqual(perf_rag[0]["similarity_max"], 0.78, places=2)
         self.assertFalse(perf_rag[0]["zero_hit"])
+        self.assertIn("primary_attempt_ms", perf_rag[0])
+        self.assertIn("fallback_init_ms", perf_rag[0])
+
+        # 3. Quando o motor primário retorna vazio e cai em fallback, preserva embedding_ms real
+        fake_kb = MagicMock()
+        fake_kb.search.return_value = []
+        fake_kb._last_search_metrics = {
+            "query_expanded": False,
+            "similarity_threshold": 0.45,
+            "embedding_ms": 142.5,
+            "chromadb_query_ms": 18.0,
+            "raw_chunks_count": 0,
+            "filtered_chunks_count": 0,
+        }
+        with (
+            patch.object(ma_rag, "VECTOR_DB_PATH", Path(self.tmp.name)),
+            patch.object(ma_rag, "_obter_knowledge_base", return_value=fake_kb),
+            patch.object(ma_rag, "_abrir_colecao_local", return_value=fake_col),
+        ):
+            ma_rag._buscar_trechos_brutos("pergunta curta")
+
+        perf_rag_all = [r for r in _read_jsonl(self.log_dir / "performance.jsonl") if r["event"] == "rag_retrieval"]
+        self.assertEqual(len(perf_rag_all), 2)
+        self.assertEqual(perf_rag_all[1]["fallback_reason"], "empty_primary_result")
+        self.assertAlmostEqual(perf_rag_all[1]["embedding_ms"], 142.5, places=1)
+        self.assertGreaterEqual(perf_rag_all[1]["primary_attempt_ms"], 0.0)
+        self.assertGreaterEqual(perf_rag_all[1]["fallback_init_ms"], 0.0)
 
         self.assertNotIn("123.456.789-00", self._all_logs_text())
 
@@ -716,6 +743,32 @@ class MetricsAggregatorAndReportTests(unittest.TestCase):
             self.assertIn("analista_elegibilidade", html)
             self.assertIn("0.70 - 0.85", html)
             self.assertNotIn("<script src=", html)
+
+    def test_allowlist_performance_permite_novas_metricas_rag_sem_pii(self) -> None:
+        filtrado = filtrar_registro_por_allowlist(
+            "performance",
+            {
+                "timestamp": "2026-12-09T15:00:00.000Z",
+                "level": "INFO",
+                "channel": "performance",
+                "event": "rag_retrieval",
+                "service": "guia-backend",
+                "source": "http",
+                "request_id": "req12345678",
+                "component": "sistema_multiagente.rag",
+                "engine": "chromadb_local_fallback",
+                "dataset_version": "programas-sociais-legislacao-v4",
+                "facets_count": 6,
+                "query_truncated_local": True,
+                "filtered_false_positives_count": 1,
+                "mensagem_usuario": "Meu nome é Maria, ganho R$ 700 e minha filha Sofia tem TEA",
+            },
+        )
+        self.assertEqual(filtrado["facets_count"], 6)
+        self.assertTrue(filtrado["query_truncated_local"])
+        self.assertEqual(filtrado["filtered_false_positives_count"], 1)
+        self.assertEqual(filtrado["dataset_version"], "programas-sociais-legislacao-v4")
+        self.assertNotIn("mensagem_usuario", filtrado)
 
 
 if __name__ == "__main__":

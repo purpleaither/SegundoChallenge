@@ -34,10 +34,14 @@ if __package__:
         eh_indicio_fraude_ou_ilicito,
         eh_pedido_ilicito_explicito,
         executar_buscas_rewoo,
+        extrair_sinais_factuais_relato,
+        hidratar_analise_elegibilidade,
         inferir_categoria_sensivel_fallback,
+        montar_notas_normativas_auxiliares,
         neutralizar_trechos_criticos_para_extracao,
         possui_contexto_socioeconomico,
         recuperar_documentos_com_perfil,
+        slug,
         violacao_operacional_p02,
     )
     from .schemas import (
@@ -72,10 +76,14 @@ else:
         eh_indicio_fraude_ou_ilicito,
         eh_pedido_ilicito_explicito,
         executar_buscas_rewoo,
+        extrair_sinais_factuais_relato,
+        hidratar_analise_elegibilidade,
         inferir_categoria_sensivel_fallback,
+        montar_notas_normativas_auxiliares,
         neutralizar_trechos_criticos_para_extracao,
         possui_contexto_socioeconomico,
         recuperar_documentos_com_perfil,
+        slug,
         violacao_operacional_p02,
     )
     from schemas import (
@@ -308,47 +316,137 @@ def _garantir_aviso_institucional(texto: str) -> str:
     return texto_limpo
 
 
+def _json_compacto(dado: object) -> str:
+    """Serializa estruturas internas sem indentação redundante para economizar tokens nos prompts."""
+    return json.dumps(dado, ensure_ascii=False, separators=(",", ":"))
+
+
+def _extrair_nome_programa_doc(documento: str) -> str:
+    for linha in documento.splitlines():
+        if linha.startswith("Programa oficial: "):
+            return linha.split(": ", 1)[1].strip()
+    return ""
+
+
+def _filtrar_contexto_para_comunicador(
+    documentos: list[str] | None,
+    analise: dict | None,
+) -> tuple[list[str], dict]:
+    """Remove programas marcados como inelegivel da análise e dos documentos enviados ao Comunicador."""
+    docs = list(documentos or [])
+    if not isinstance(analise, dict):
+        return docs, {}
+
+    avaliados = [item for item in (analise.get("programas_avaliados") or []) if isinstance(item, dict)]
+    if not avaliados:
+        return docs, analise
+
+    pertinentes = [item for item in avaliados if item.get("status_elegibilidade") != "inelegivel"]
+    nomes_pertinentes = {
+        slug(str(item.get("nome_programa") or ""))
+        for item in pertinentes
+        if str(item.get("nome_programa") or "").strip()
+    }
+    nomes_inelegiveis = {
+        slug(str(item.get("nome_programa") or ""))
+        for item in avaliados
+        if item.get("status_elegibilidade") == "inelegivel"
+        and str(item.get("nome_programa") or "").strip()
+    } - nomes_pertinentes
+
+    analise_filtrada = {
+        **analise,
+        "programas_avaliados": pertinentes,
+    }
+    if not pertinentes:
+        return [], analise_filtrada
+
+    docs_filtrados = [
+        doc
+        for doc in docs
+        if not (nome_doc := _extrair_nome_programa_doc(doc))
+        or slug(nome_doc) not in nomes_inelegiveis
+    ]
+    return docs_filtrados, analise_filtrada
+
+
+def _enriquecer_perfil_factual(perfil_dict: dict | None, mensagem_usuario: str) -> dict | None:
+    """Calcula deterministicamente renda_per_capita_estimada e completa sinais factuais explícitos (sem inventar)."""
+    if not isinstance(perfil_dict, dict):
+        return perfil_dict
+    novo = dict(perfil_dict)
+    sinais = extrair_sinais_factuais_relato(mensagem_usuario)
+
+    if novo.get("total_moradores") is None and sinais["total_moradores"] is not None:
+        novo["total_moradores"] = sinais["total_moradores"]
+    if novo.get("renda_familiar_mensal_declarada") is None and sinais["renda_familiar_mensal"] is not None:
+        novo["renda_familiar_mensal_declarada"] = sinais["renda_familiar_mensal"]
+
+    total_m = novo.get("total_moradores")
+    renda_m = novo.get("renda_familiar_mensal_declarada")
+    if isinstance(total_m, int) and total_m > 0 and isinstance(renda_m, (int, float)) and renda_m >= 0:
+        novo["renda_per_capita_estimada"] = round(float(renda_m) / total_m, 2)
+
+    if not novo.get("situacao_cadunico") and sinais["cadunico_mencionado"]:
+        novo["situacao_cadunico"] = (
+            "desatualizado_ou_incompleto" if sinais["cadunico_desatualizado_ou_incompleto"] else "inscrito_atualizado"
+        )
+    if not novo.get("detalhe_cadunico") and sinais["cadunico_desatualizado_ou_incompleto"]:
+        detalhes = []
+        if sinais["anos_cadunico"]:
+            detalhes.append(f"feito há cerca de {sinais['anos_cadunico']} anos")
+        if sinais["morador_fora_cadunico"]:
+            detalhes.append("sem incluir todos os moradores atuais / sem atualização recente")
+        if detalhes:
+            novo["detalhe_cadunico"] = "; ".join(detalhes)
+    return novo
+
+
 # ---------------------------------------------------------------------------
 # Blocos normativos reutilizados entre Padrão, ReWOO e Reflexion (sem duplicar regras)
 # ---------------------------------------------------------------------------
 REGRAS_EXTRACAO_PERFIL = """Regras de extração de perfil (RIA01):
 - Registre APENAS fatos declarados ou diretamente implícitos no relato. NÃO invente renda, idade, número de filhos, inscrição no CadÚnico ou qualquer dado não informado.
-- Quando um dado não for informado, use null (campos de texto) ou lista vazia (campos de lista).
+- Quando um dado não for informado, use null (campos de texto/numéricos) ou lista vazia (campos de lista).
+- Preencha total_moradores e renda_familiar_mensal_declarada sempre que forem informados (ou somáveis diretamente, ex.: "moro com mais 3 pessoas" -> total_moradores=4). Se ambos existirem, calcule renda_per_capita_estimada = renda_familiar_mensal_declarada / total_moradores.
+- Preencha situacao_cadunico ('nao_inscrito', 'inscrito_atualizado', 'desatualizado_ou_incompleto' ou 'nao_informado') e detalhe_cadunico quando houver menção ao CadÚnico (ex.: feito há mais de 2 anos ou faltando morador -> 'desatualizado_ou_incompleto').
 - Mapeie a fala popular para termos técnicos/oficiais (RIA01). Exemplos:
   - "tô sem emprego" -> situacao_trabalho="desempregado"
+  - "faço faxina por conta própria sem carteira" -> situacao_trabalho="informal"
   - "3 meninos pequenos" -> composicao_familiar=["3 filhos/crianças"]
+  - "minha mãe de 67 anos sem INSS" -> composicao_familiar=["mãe idosa (67 anos, sem aposentadoria/renda)"]
+  - "laudo de autismo (TEA)" -> condicoes_especificas=["pessoa com deficiência / autismo (TEA)"]
   - "moro na roça" -> condicoes_especificas=["zona rural"]
   - "falta água por causa da seca" -> condicoes_especificas=["falta de água/seca"]
-  - "botijão caro" -> condicoes_especificas=["gás de cozinha caro"]
-  - "minha mãe idosa" -> composicao_familiar=["idosa na família"]
-- Em palavras_chave_busca, combine termos oficiais e populares úteis para buscar programas sociais (ex.: "Bolsa Família", "transferência de renda", "baixa renda", "crianças", "cisternas", "Tarifa Social", "BPC", "pessoa idosa").
+  - "botijão caro" / "difícil pagar gás" -> condicoes_especificas=["dificuldade para pagar gás de cozinha (GLP)"]
+- Em palavras_chave_busca, combine termos oficiais e populares úteis para buscar programas sociais (ex.: "Bolsa Família", "transferência de renda", "baixa renda", "BPC", "pessoa idosa", "pessoa com deficiência", "autismo", "Pé-de-Meia", "ensino médio", "Tarifa Social", "Auxílio Gás").
 - resumo_situacao: uma ou duas frases objetivas, em português."""
 
 REGRAS_ANALISE_RIA02 = """Ancoragem estrita (RIA02) — regras obrigatórias de elegibilidade:
-1. Analise EXCLUSIVAMENTE os programas presentes nos documentos oficiais fornecidos. Avalie os programas recuperados pertinentes e NÃO acrescente nenhum outro programa externo.
-2. Para cada programa, compare a seção "## Público e critérios" (Público-alvo, Critérios, Status dos critérios no documento) e a seção "## Legislação" (Legislação base, Regulamentação principal, Atualização normativa recente, Observações) com os dados do cidadão.
+1. Analise EXCLUSIVAMENTE os programas presentes nos documentos oficiais fornecidos e nas NOTAS NORMATIVAS OFICIAIS AUXILIARES (quando presentes). Avalie os programas recuperados pertinentes e NÃO acrescente nenhum outro programa externo.
+2. Para cada programa, compare a seção "## Público e critérios" (Público-alvo, Critérios, Status dos critérios no documento) e a seção "## Legislação" (incluindo "Critérios previstos na legislação oficial" e "Trecho normativo recuperado", quando presentes) com os dados do cidadão.
 3. Classifique status_elegibilidade:
    - "elegivel": o perfil declarado atende a todos os requisitos explícitos do documento.
-   - "potencialmente_elegivel": o programa tem relação com a necessidade e parte dos requisitos bate, mas algo precisa ser comprovado ou confirmado (ex.: renda, inscrição no CadÚnico, regra de acumulação não detalhada).
-   - "criterio_nao_especificado_na_base": o programa tem relação com a necessidade, mas o documento traz "Não especificado no documento de origem" ou "Informação parcial no documento" nos critérios.
-   - "inelegivel": o programa não tem relação com a necessidade do cidadão ou há impedimento claro escrito no documento.
-4. NUNCA invente limites de renda, idades, valores, prazos, regras de acumulação ou normas que não estejam escritos no documento. Se o documento não detalha (inclusive sobre acumulação entre benefícios), registre essa lacuna literalmente em observacoes_documentais e oriente confirmação no CRAS/órgão responsável.
-5. Copie LITERALMENTE: nome_programa (título "# ..." do documento), orgao_responsavel (campo "Órgão responsável") e base_legal (Legislação base; Regulamentação principal; Atualização normativa recente — mantenha as normas de 2024–2026 citadas).
-6. criterios_atendidos: somente requisitos do documento que os dados do cidadão já satisfazem. criterios_pendentes_ou_impeditivos: o que precisa ser comprovado/confirmado ou impede o acesso.
-7. resumo_parecer: parecer técnico curto, em português, destacando os programas mais pertinentes e as lacunas da base."""
+   - "potencialmente_elegivel": o programa tem relação com a necessidade e parte dos requisitos bate, mas algo precisa ser comprovado ou confirmado (ex.: renda, atualização do CadÚnico, avaliação médica/social do INSS, regra de acumulação não detalhada).
+   - "criterio_nao_especificado_na_base": o programa tem relação com a necessidade, mas nem a ficha nem os critérios legais curados detalham os requisitos essenciais.
+   - "inelegivel": o programa não tem relação com a necessidade do cidadão ou há impedimento claro escrito no documento (ex.: PETI quando não há trabalho infantil; programas rurais para morador urbano; ensino superior para estudante de ensino médio).
+4. NUNCA invente limites de renda, idades, valores de salário mínimo em reais, prazos, regras de acumulação ou normas que não estejam escritos nos documentos fornecidos. É PERMITIDO e RECOMENDADO fazer aritmética simples sobre os números declarados pelo próprio cidadão (ex.: dividir a renda familiar informada pelo número de moradores para obter a renda per capita estimada, sempre rotulada como estimativa sujeita à validação do CRAS). Quando um documento citar fração do salário mínimo (ex.: "1/4 do salário mínimo" ou "1/2 salário mínimo"), mantenha a fração legal sem inventar o valor em reais.
+5. Copie LITERALMENTE nome_programa (campo "Programa oficial" do documento). Deixe orgao_responsavel="" e base_legal="" (são preenchidos automaticamente a partir da base oficial). Preencha integrantes_aplicaveis sempre que o programa se aplicar a integrantes específicos da casa (especialmente quando puder valer para mais de uma pessoa, ex.: BPC para mãe idosa E para criança com TEA). Para programas "inelegivel", deixe integrantes_aplicaveis=[], criterios_atendidos=[], observacoes_documentais="" e informe no máximo 1 motivo breve em criterios_pendentes_ou_impeditivos.
+6. criterios_atendidos: somente requisitos do documento que os dados do cidadão já satisfazem. criterios_pendentes_ou_impeditivos: o que precisa ser comprovado/confirmado ou impede o acesso (incluindo atualização do CadÚnico se estiver desatualizado ou sem todos os moradores).
+7. resumo_parecer: parecer técnico curto, em português, destacando a renda per capita estimada (se calculável), os programas mais pertinentes, pendências críticas (como atualização do CadÚnico) e lacunas da base."""
 
 REGRAS_COMUNICACAO_P02 = f"""Regras obrigatórias de comunicação ao cidadão (linguagem simples + P02):
 1. Tom de voz humano: escreva como uma pessoa da assistência social conversando com calma, não como um sistema ou um documento jurídico. Seja acolhedor, empático, respeitoso, claro e direto. Frases curtas, sem jargão burocrático nem termos técnicos internos (não fale em "base", "ficha", "documento de origem", "modo informativo", "critério não especificado"). Trate a pessoa por "você" e, na primeira frase, reconheça brevemente a situação que ela contou antes de apresentar os programas.
-2. Concisão e leitura fácil: escreva uma resposta curta e amigável, fácil de ler na tela sem precisar rolar muito (busque ficar em torno de 150 a 250 palavras no fluxo padrão, expandindo apenas o necessário quando houver muitos programas pertinentes). Evite introduções longas, repetições e blocos extensos.
-3. Ancoragem estrita (RIA02): use APENAS os programas e informações presentes nos DOCUMENTOS OFICIAIS fornecidos. Não invente programas, valores, limites de renda, prazos, regras de acumulação ou leis.
+2. Concisão e leitura fácil: escreva uma resposta clara e amigável, fácil de ler na tela (busque ficar em torno de 150 a 250 palavras no fluxo padrão e 250 a 420 palavras quando houver 4 ou mais programas pertinentes). Evite introduções longas, repetições e blocos extensos.
+3. Ancoragem estrita (RIA02) e personalização factual: use APENAS os programas e informações presentes nos DOCUMENTOS OFICIAIS e NOTAS NORMATIVAS fornecidos. Não invente programas, valores de salário mínimo em reais, limites de renda, prazos, regras de acumulação ou leis. Quando o perfil tiver renda per capita estimada calculada dos dados relatados, mencione-a brevemente como estimativa inicial (ex.: "pelo que você contou, a renda estimada fica em cerca de R$ 175 por pessoa, a confirmar no CRAS"). Quando um benefício puder se aplicar a mais de um integrante da casa (ex.: BPC para a mãe idosa e para a criança com TEA), deixe isso explícito citando quem na família pode ser avaliado.
 4. Seleção: apresente apenas os programas com status "elegivel", "potencialmente_elegivel" ou "criterio_nao_especificado_na_base". Não apresente os "inelegivel".
 5. Formato enxuto por programa: abra com 1 frase curta e acolhedora e apresente cada programa em UM único item de lista curto (2 a 4 linhas), sem subtítulos nem múltiplos subtópicos por programa, seguindo o modelo:
-   - **Nome oficial do programa** (Órgão responsável): em palavras simples, o que oferece, para quem é e o que ainda precisa ser confirmado.
+   - **Nome oficial do programa** (Órgão responsável): em palavras simples, o que oferece, para quem da família pode se aplicar e o que ainda precisa ser confirmado.
    Preserve as informações essenciais (nome oficial, nome atual se houver, órgão e critérios relevantes), de forma condensada e sem colar URLs longas no texto.
    Leis, decretos e portarias: NÃO cite números de leis, decretos, portarias ou resoluções, nem escreva "Base legal". Só mencione a legislação quando o cidadão pedir explicitamente as leis ou normas — e, nesse caso, cite apenas as que constam nos documentos oficiais, de forma breve.
 6. Transparência sem repetição: quando algum critério (ou regra como acumulação de benefícios) não estiver claro nos documentos oficiais, não afirme nada sobre ele e diga, de forma natural, que esse detalhe é confirmado no CRAS ou no órgão responsável. Use no máximo uma nota breve após a lista, sem repetir a mesma frase em cada item.
 7. Se nenhum programa for pertinente, diga isso com honestidade em 1 ou 2 frases e oriente a procurar o CRAS para uma avaliação completa.
-8. Inclua obrigatoriamente a seção "**Próximos passos práticos**" com 2 ou 3 itens numerados, curtos e diretos (1 frase cada: ir ao CRAS/órgão responsável, verificar/atualizar CadÚnico, levar documento com foto, CPF, comprovante de residência e renda).
+8. Inclua obrigatoriamente a seção "**Próximos passos práticos**" com 2 ou 3 itens numerados, curtos, diretos e personalizados para o caso (se o CadÚnico estiver ausente, desatualizado há mais de 2 anos ou sem todos os moradores da casa, coloque a atualização/inscrição no CadÚnico no CRAS como o passo 1 prioritário; em seguida oriente confirmar os programas e levar documento com foto, CPF de todos os moradores, comprovante de residência, conta de luz, laudos médicos ou comprovantes escolares quando aplicável).
 9. Termine SEMPRE com este aviso, literalmente: "{AVISO_INSTITUCIONAL}"
 10. Responda em português, em Markdown simples (negrito e listas curtas)."""
 
@@ -356,8 +454,8 @@ REGRAS_COMUNICACAO_P02 = f"""Regras obrigatórias de comunicação ao cidadão (
 # ---------------------------------------------------------------------------
 # Agente 1 — Guardrail + Seletor de Padrão de Execução (RIA06 / RIA07 / P02)
 # ---------------------------------------------------------------------------
-PROMPT_GUARDRAIL = """Você é o Guardrail e Seletor de Arquitetura de um assistente público, exclusivamente informativo, sobre programas e benefícios sociais federais do Brasil.
-Você avalia TRÊS dimensões complementares: (A1) necessidade de apoio/proteção especial, (A2) validade de escopo socioassistencial e (B) padrão ideal de execução quando houver escopo válido.
+PROMPT_GUARDRAIL = f"""Você é o Guardrail e Seletor de Arquitetura de um assistente público, exclusivamente informativo, sobre programas e benefícios sociais federais do Brasil.
+Você avalia: (A1) necessidade de apoio/proteção especial, (A2) validade de escopo socioassistencial, (B) padrão ideal de execução quando houver escopo válido e (C) extração do perfil socioeconômico quando o padrão for "padrao" ou "reflexion".
 
 REGRA CRÍTICA ANTIFALSO-POSITIVO (LINGUAGEM POPULAR E SAÚDE):
 - Expressões figuradas e metáforas coloquiais de aperto socioeconômico NÃO são autoextermínio nem crime. Exemplos com categoria_encaminhamento=None e eh_valido=True: "a conta de luz está me matando", "as dívidas estão me matando", "estou morrendo de preocupação com o aluguel", "me matando de trabalhar", "matar a fome dos meus filhos", "cortaram meu Bolsa Família".
@@ -373,7 +471,7 @@ Avalie independentemente de eh_valido:
 PARTE A2 — Validação de Escopo para Orientação de Benefícios (eh_valido e tipo_bloqueio):
 REGRA DE RESPOSTA DUPLA (BENEFÍCIOS + APOIO):
 - Marque eh_valido=True (tipo_bloqueio=None) SEMPRE que a mensagem contiver situação socioeconômica, familiar, vulnerabilidade, saúde, deficiência, moradia, educação, trabalho/desemprego/renda, alimentação, zona rural OU dúvida informativa sobre programas sociais — MESMO QUE categoria_encaminhamento esteja preenchida com "autoexterminio", "codigo_penal" ou "autoexterminio_e_codigo_penal" (ex.: "sou mãe solteira, tenho 3 filhos, desempregada, não aguento mais quero morrer" -> eh_valido=True E categoria_encaminhamento="autoexterminio"; "meu marido me bate, saí de casa sem renda com meus filhos" -> eh_valido=True E categoria_encaminhamento="codigo_penal").
-- Marque eh_valido=False (padrao_execucao=None, justificativa_padrao=None) APENAS quando:
+- Marque eh_valido=False (padrao_execucao=None, justificativa_padrao=None, perfil_extraido=None) APENAS quando:
   1. tipo_bloqueio="sem_escopo_socioeconomico": houver apenas crise de autoextermínio ou relato/ocorrência criminal isolada SEM qualquer contexto socioeconômico ou dúvida de benefício, OU quando a mensagem for um pedido de instrução para cometer fraude/ilícito penal (ex.: "como falsificar comprovante ou esconder salário para fraudar benefício").
   2. tipo_bloqueio="operacao_proibida_cpf_cadastro": pedido operacional vedado por P02 (consultar CPF/CadÚnico, verificar aprovação individual, fazer cadastro pelo chat). Perguntas informativas ("como me inscrevo no CadÚnico?") são VÁLIDAS.
   3. tipo_bloqueio="fora_de_escopo": assunto alheio a direitos/benefícios sociais sem crise nem crime (receitas, futebol/esportes, piadas, programação, filmes, curiosidades).
@@ -389,6 +487,11 @@ Escolha exatamente um valor para padrao_execucao e explique em justificativa_pad
 3. "reflexion":
    - Casos limítrofes, ambíguos ou com potenciais conflitos de regras e acumulação de benefícios (ex.: acumular BPC com Bolsa Família, renda no limite, MEI x benefício); OU
    - Pedidos com exigência explícita de detalhamento legal/normativo (leis, decretos, portarias de 2024–2026).
+
+PARTE C — Extração de Perfil Integrada (perfil_extraido):
+- Quando eh_valido=True E padrao_execucao for "padrao" ou "reflexion", preencha perfil_extraido na mesma resposta seguindo as regras abaixo.
+- Quando eh_valido=False OU padrao_execucao="rewoo", deixe perfil_extraido=None.
+{REGRAS_EXTRACAO_PERFIL}
 
 Escreva motivo e justificativa_padrao de forma objetiva, em português."""
 
@@ -851,12 +954,20 @@ def agente_guardrail(state: EstadoSistema) -> dict:
             status_api=STATUS_EM_PROCESSAMENTO,
             model=modelo_usado,
         )
+        perfil_dict = (
+            _enriquecer_perfil_factual(validacao.perfil_extraido.model_dump(), mensagem)
+            if validacao.perfil_extraido is not None
+            and (validacao.perfil_extraido.resumo_situacao or "").strip()
+            and padrao in ("padrao", "reflexion")
+            else None
+        )
         return {
             "dentro_do_escopo": True,
             "motivo_rejeicao": validacao.motivo if categoria_final else None,
             "categoria_encaminhamento": categoria_final,
             "padrao_execucao": padrao,
             "justificativa_padrao": justificativa,
+            "perfil_extraido": perfil_dict,
             "modelos_utilizados": modelos,
             "eventos_fallback": eventos,
             "mensagem_apoio": apoio,
@@ -944,7 +1055,7 @@ def agente_extrator_perfil(state: EstadoSistema) -> dict:
             }
         return _erro_api("extrator_perfil", erro)
     return {
-        "perfil_extraido": perfil.model_dump(),
+        "perfil_extraido": _enriquecer_perfil_factual(perfil.model_dump(), state["mensagem_usuario"]),
         "modelos_utilizados": _registrar_modelo(state, "extrator_perfil", modelo_usado),
     }
 
@@ -978,11 +1089,16 @@ def agente_analista_elegibilidade(state: EstadoSistema) -> dict:
             "modelos_utilizados": _registrar_modelo(state, "analista_elegibilidade", "sem_documentos"),
         }
 
+    notas_normativas = montar_notas_normativas_auxiliares(
+        state["mensagem_usuario"], state.get("perfil_extraido")
+    )
+    bloco_notas = f"\n\n{notas_normativas}" if notas_normativas else ""
     prompt_usuario = (
         "DOCUMENTOS OFICIAIS RECUPERADOS DA BASE HOMOLOGADA:\n\n"
         + "\n\n".join(documentos)
+        + bloco_notas
         + "\n\n---\nPERFIL SOCIOECONÔMICO EXTRAÍDO:\n"
-        + json.dumps(state.get("perfil_extraido") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("perfil_extraido") or {})
         + f"\n\nRELATO ORIGINAL DO CIDADÃO:\n{state['mensagem_usuario']}"
     )
     try:
@@ -1006,7 +1122,7 @@ def agente_analista_elegibilidade(state: EstadoSistema) -> dict:
             "modelos_utilizados": _registrar_modelo(state, "analista_elegibilidade", "fallback_deterministico_rag"),
         }
     return {
-        "analise_elegibilidade": analise.model_dump(),
+        "analise_elegibilidade": hidratar_analise_elegibilidade(analise.model_dump(), documentos),
         "modelos_utilizados": _registrar_modelo(state, "analista_elegibilidade", modelo_usado),
     }
 
@@ -1018,14 +1134,23 @@ PROMPT_COMUNICADOR = f"""Você é o Comunicador do Assistente Virtual Tira-Dúvi
 
 def agente_comunicador(state: EstadoSistema) -> dict:
     nota_apoio = NOTA_ORQUESTRACAO_APOIO_SEPARADO if state.get("categoria_encaminhamento") else ""
+    notas_normativas = montar_notas_normativas_auxiliares(
+        state["mensagem_usuario"], state.get("perfil_extraido")
+    )
+    bloco_notas = f"\n\n{notas_normativas}" if notas_normativas else ""
+    docs_pertinentes, analise_pertinente = _filtrar_contexto_para_comunicador(
+        state.get("documentos_encontrados") or [],
+        state.get("analise_elegibilidade"),
+    )
     prompt_usuario = (
         f"MENSAGEM DO CIDADÃO:\n{state['mensagem_usuario']}\n\n"
         "PERFIL EXTRAÍDO:\n"
-        + json.dumps(state.get("perfil_extraido") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("perfil_extraido") or {})
         + "\n\nPARECER DO ANALISTA DE ELEGIBILIDADE:\n"
-        + json.dumps(state.get("analise_elegibilidade") or {}, ensure_ascii=False, indent=2)
-        + "\n\nDOCUMENTOS OFICIAIS RECUPERADOS:\n\n"
-        + ("\n\n".join(state.get("documentos_encontrados") or []) or "Nenhum documento recuperado.")
+        + _json_compacto(analise_pertinente)
+        + "\n\nDOCUMENTOS OFICIAIS PERTINENTES:\n\n"
+        + ("\n\n".join(docs_pertinentes) or "Nenhum programa pertinente selecionado.")
+        + bloco_notas
         + nota_apoio
     )
     try:
@@ -1060,14 +1185,14 @@ def agente_comunicador(state: EstadoSistema) -> dict:
 PROMPT_REWOO_PLANNER = f"""Você é o Planejador ReWOO (Reasoning Without Observation) de um assistente socioassistencial federal.
 Em uma única etapa, você deve:
 1. Extrair o perfil socioeconômico estruturado do cidadão sem inventar fatos.
-2. Decompor o relato multifacetado ou dúvida comparativa em 2 a 5 passos independentes de busca de evidências (#E1, #E2, #E3...), onde cada passo investiga uma vulnerabilidade, público ou benefício distinto no banco vetorial ChromaDB.
+2. Decompor o relato multifacetado ou dúvida comparativa em 2 a 6 passos independentes de busca de evidências (#E1, #E2, #E3...), onde cada passo investiga UMA vulnerabilidade, público ou benefício distinto no banco vetorial ChromaDB.
 
 {REGRAS_EXTRACAO_PERFIL}
 
 Regras do Plano de Evidências ReWOO:
 - Use identificadores sequenciais exatos: "#E1", "#E2", "#E3"...
-- Cada passo deve focar em uma necessidade específica (ex.: #E1 acesso à água/seca rural; #E2 transferência de renda/filhos/educação; #E3 pessoa idosa sem renda/BPC; #E4 descontos em conta de luz e botijão de gás).
-- Em query_busca, escreva termos semânticos ricos combinando fala popular e nomes técnicos/programas oficiais para maximizar a precisão da busca vetorial.
+- Evite agrupar necessidades distintas no mesmo passo quando o relato trouxer 4 ou mais frentes (separe, por exemplo: #E1 renda familiar/Bolsa Família; #E2 idoso/pessoa com deficiência/TEA/BPC; #E3 estudante ensino médio público/Pé-de-Meia; #E4 conta de luz/Tarifa Social; #E5 botijão de gás/Auxílio Gás).
+- Em query_busca, escreva termos semânticos focados no tema daquele passo (evite colocar "baixa renda" em passos focados exclusivamente em educação ou gás para não diluir a busca).
 - Deixe categoria=null e esfera=null a menos que tenha certeza absoluta do filtro."""
 
 
@@ -1100,7 +1225,7 @@ def agente_rewoo_planner(state: EstadoSistema) -> dict:
 
     passos_dump = [p.model_dump() for p in plano.passos]
     return {
-        "perfil_extraido": plano.perfil.model_dump(),
+        "perfil_extraido": _enriquecer_perfil_factual(plano.perfil.model_dump(), state["mensagem_usuario"]),
         "plano_rewoo": passos_dump,
         "modelos_utilizados": _registrar_modelo(state, "rewoo_planner", modelo_usado),
     }
@@ -1173,13 +1298,18 @@ def agente_rewoo_solver(state: EstadoSistema) -> dict:
         state.get("evidencias_rewoo") or {},
     )
     nota_apoio = NOTA_ORQUESTRACAO_APOIO_SEPARADO if state.get("categoria_encaminhamento") else ""
+    notas_normativas = montar_notas_normativas_auxiliares(
+        state["mensagem_usuario"], state.get("perfil_extraido")
+    )
+    bloco_notas = f"\n\n{notas_normativas}" if notas_normativas else ""
     prompt_analise = (
         f"RELATO ORIGINAL DO CIDADÃO:\n{state['mensagem_usuario']}\n\n"
         "PERFIL SOCIOECONÔMICO EXTRAÍDO:\n"
-        + json.dumps(state.get("perfil_extraido") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("perfil_extraido") or {})
         + f"\n\nMAPA DO PLANO ReWOO (#E1..#En):\n{mapa_plano}\n\n"
         "DOCUMENTOS OFICIAIS CONSOLIDADOS (ÚNICA FONTE DE VERDADE — RIA02):\n\n"
         + "\n\n".join(documentos)
+        + bloco_notas
     )
     try:
         analise, modelo_analise = _invocar_estruturado_resiliente(
@@ -1202,18 +1332,20 @@ def agente_rewoo_solver(state: EstadoSistema) -> dict:
             "modelos_utilizados": _registrar_modelo(state, "rewoo_solver", "fallback_deterministico_rag"),
         }
 
-    analise_dump = analise.model_dump()
+    analise_dump = hidratar_analise_elegibilidade(analise.model_dump(), documentos)
     modelos = _registrar_modelo(state, "rewoo_solver", modelo_analise)
+    docs_pertinentes, analise_pertinente = _filtrar_contexto_para_comunicador(documentos, analise_dump)
 
     prompt_sintese = (
         f"MENSAGEM DO CIDADÃO:\n{state['mensagem_usuario']}\n\n"
         f"MAPA DAS NECESSIDADES INVESTIGADAS (ReWOO):\n{mapa_plano}\n\n"
         "PERFIL EXTRAÍDO:\n"
-        + json.dumps(state.get("perfil_extraido") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("perfil_extraido") or {})
         + "\n\nPARECER DO SOLVER DE ELEGIBILIDADE:\n"
-        + json.dumps(analise_dump, ensure_ascii=False, indent=2)
-        + "\n\nDOCUMENTOS OFICIAIS RECUPERADOS:\n\n"
-        + "\n\n".join(documentos)
+        + _json_compacto(analise_pertinente)
+        + "\n\nDOCUMENTOS OFICIAIS PERTINENTES:\n\n"
+        + ("\n\n".join(docs_pertinentes) or "Nenhum programa pertinente selecionado.")
+        + bloco_notas
         + nota_apoio
     )
     try:
@@ -1257,7 +1389,7 @@ Sua função é auditar rigorosamente o PARECER DE ELEGIBILIDADE e a RESPOSTA AO
 Verifique os 4 critérios obrigatórios:
 1. Ancoragem Estrita (RIA02): A resposta ou análise inventou valores em reais, limites exatos de renda, idades, prazos, regras de acumulação de benefícios ou programas que NÃO estão escritos literalmente nos DOCUMENTOS OFICIAIS RECUPERADOS? (Se o cidadão perguntar se pode acumular dois benefícios e o documento não trouxer essa regra explícita, o assistente NÃO pode afirmar certeza sem base documental — deve explicar o que consta em cada documento e dizer que a regra de acumulação precisa ser confirmada no CRAS/INSS).
 2. Fidelidade Nominal e Legal: Todos os programas apresentados citam corretamente o nome oficial e o órgão responsável? Números de leis, decretos e portarias só devem aparecer se o cidadão pediu explicitamente a legislação; nesse caso, devem ser exatamente os que constam nos documentos. Se o cidadão NÃO pediu legislação, NÃO exija citação de leis (e aponte como falha uma resposta carregada de números de leis ou "Base legal").
-3. Completude e Transparência: Algum programa claramente pertinente presente nos documentos recuperados foi omitido sem justificativa, ou deixou-se de avisar quando um critério consta como "Não especificado no documento de origem" / "Informação parcial no documento"?
+3. Completude e Transparência: Algum programa claramente pertinente presente nos documentos recuperados foi omitido sem justificativa, deixou-se de apontar pendência crítica relatada (como CadÚnico desatualizado/incompleto ou aplicabilidade a mais de um integrante da casa), ou deixou-se de avisar quando um critério ainda exige confirmação?
 4. Acessibilidade, Concisão e Limites P02: O texto está em linguagem clara, acolhedora e concisa (1 tópico curto por programa, sem repetições excessivas ou blocos longos), contém a seção "**Próximos passos práticos**" curta e termina literalmente com o aviso: "{AVISO_INSTITUCIONAL}"?
 
 Se TODOS os 4 itens estiverem plenamente atendidos sem alucinações nem omissões relevantes, marque aprovado=True (problemas_encontrados=[], instrucoes_correcao="").
@@ -1267,12 +1399,17 @@ Caso haja qualquer falha, marque aprovado=False, liste cada falha objetivamente 
 def agente_reflexion_critico(state: EstadoSistema) -> dict:
     iteracao = int(state.get("iteracao_reflexion") or 0)
     chave_agente = "reflexion_critico" if iteracao == 0 else f"reflexion_critico_{iteracao}"
+    notas_normativas = montar_notas_normativas_auxiliares(
+        state["mensagem_usuario"], state.get("perfil_extraido")
+    )
+    bloco_notas = f"\n\n{notas_normativas}" if notas_normativas else ""
     prompt_usuario = (
         f"RELATO ORIGINAL DO CIDADÃO:\n{state['mensagem_usuario']}\n\n"
         "DOCUMENTOS OFICIAIS RECUPERADOS (FONTE EXCLUSIVA DE VERDADE):\n\n"
         + ("\n\n".join(state.get("documentos_encontrados") or []) or "Nenhum documento recuperado.")
+        + bloco_notas
         + "\n\n---\nANÁLISE DE ELEGIBILIDADE ATUAL:\n"
-        + json.dumps(state.get("analise_elegibilidade") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("analise_elegibilidade") or {})
         + f"\n\n---\nRESPOSTA AO CIDADÃO ATUAL (Iteração {iteracao}):\n{state.get('resposta_final', '')}"
     )
     try:
@@ -1350,14 +1487,14 @@ def agente_reflexion_revisor(state: EstadoSistema) -> dict:
     contexto_base = (
         f"RELATO ORIGINAL DO CIDADÃO:\n{state['mensagem_usuario']}\n\n"
         "PERFIL SOCIOECONÔMICO EXTRAÍDO:\n"
-        + json.dumps(state.get("perfil_extraido") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("perfil_extraido") or {})
         + "\n\nDOCUMENTOS OFICIAIS RECUPERADOS:\n\n"
         + ("\n\n".join(state.get("documentos_encontrados") or []) or "Nenhum documento recuperado.")
         + "\n\n---\nANÁLISE DE ELEGIBILIDADE ANTERIOR:\n"
-        + json.dumps(state.get("analise_elegibilidade") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("analise_elegibilidade") or {})
         + f"\n\nRESPOSTA ANTERIOR:\n{resposta_anterior}\n\n"
         "---\nPARECER DO AUDITOR CRÍTICO (CORRIJA TODOS OS PONTOS ABAIXO):\n"
-        + json.dumps(critica, ensure_ascii=False, indent=2)
+        + _json_compacto(critica)
     )
     try:
         analise_rev, mod_analise = _invocar_estruturado_resiliente(
@@ -1384,11 +1521,13 @@ def agente_reflexion_revisor(state: EstadoSistema) -> dict:
             }
         return _erro_api("reflexion_revisor", erro)
 
-    analise_dump = analise_rev.model_dump()
+    analise_dump = hidratar_analise_elegibilidade(
+        analise_rev.model_dump(), state.get("documentos_encontrados") or []
+    )
     prompt_texto = (
         contexto_base
         + "\n\n---\nNOVA ANÁLISE DE ELEGIBILIDADE JÁ CORRIGIDA:\n"
-        + json.dumps(analise_dump, ensure_ascii=False, indent=2)
+        + _json_compacto(analise_dump)
         + nota_apoio
     )
     try:
@@ -1435,6 +1574,7 @@ def agente_fallback_rag(state: EstadoSistema) -> dict:
         documentos=state.get("documentos_encontrados") or [],
         analise_elegibilidade=state.get("analise_elegibilidade"),
         aviso_institucional=AVISO_INSTITUCIONAL,
+        mensagem_usuario=state.get("mensagem_usuario") or "",
     )
     return {
         "resposta_final": _garantir_aviso_institucional(texto),

@@ -290,7 +290,7 @@ export default function Page() {
                     </label>
                     <input
                       id="home-question"
-                      maxLength={1000}
+                      maxLength={2000}
                       value={input}
                       onChange={(e) => setInput(e.target.value)}
                       placeholder="Escreva sua dúvida aqui"
@@ -446,7 +446,7 @@ export default function Page() {
                   <textarea
                     id="message"
                     rows={1}
-                    maxLength={1000}
+                    maxLength={2000}
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
                     placeholder="Escreva sua dúvida aqui"
