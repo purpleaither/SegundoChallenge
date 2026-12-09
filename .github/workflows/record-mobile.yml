@@ -1,0 +1,67 @@
+name: Gravar demonstração no celular
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [deploy/vercel]
+    paths:
+      - .github/workflows/record-mobile.yml
+      - scripts/mobile/record-mobile.cjs
+
+permissions:
+  contents: read
+
+jobs:
+  gravar:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        scenario: [celular]
+    name: Gravar ${{ matrix.scenario }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Instalar navegador para gravação
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          mkdir -p /tmp/chatbot-recorder
+          cd /tmp/chatbot-recorder
+          npm init -y
+          npm install --save-exact playwright@1.56.1
+          npx playwright install --with-deps chromium
+      - name: Gravar interação real no site publicado
+        env:
+          NODE_PATH: /tmp/chatbot-recorder/node_modules
+          DEMO_SCENARIO: ${{ matrix.scenario }}
+        run: node scripts/mobile/record-mobile.cjs
+      - name: Converter gravação para MP4
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          videos=(recording/*.webm)
+          if (( ${#videos[@]} == 0 )); then
+            echo "Nenhuma gravação foi produzida."
+            exit 1
+          fi
+          ffmpeg -y -i "${videos[0]}" -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -movflags +faststart recording/${{ matrix.scenario }}.mp4
+          ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height -of json recording/${{ matrix.scenario }}.mp4
+      - name: Disponibilizar vídeo e resultado
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gravacao-${{ matrix.scenario }}
+          path: |
+            recording/*.mp4
+            recording/*.png
+            recording/*.json
+            recording/*.txt
+            recording/*.wav
+          if-no-files-found: warn
+          retention-days: 14
