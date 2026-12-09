@@ -52,5 +52,20 @@ rewrites atuais apontando para endereços privados/localhost em produção.
 A preparação atual está na branch local `deploy/vercel`. Foram executados 40 testes
 de frontend, typecheck e build com sucesso. Next.js foi atualizado de 16.4.3 para
 16.4.6; a instalação reportou zero vulnerabilidades na árvore de dependências.
-Não foram alteradas configurações remotas, contratado serviço nem publicado deploy.
-Acesso ao projeto Vercel e destinos reais dos serviços ainda são necessários.
+A conta foi autenticada e o worktree foi vinculado ao projeto existente, sem criar
+outro projeto. Inspeção confirmada em 09/12/2026:
+
+- Projeto: `tcc-3/segundochallenge`, plano Hobby.
+- ID: `prj_cfkP2MDpyKW7MpEyZ19dM1311cK7`.
+- Repositório: `purpleaither/SegundoChallenge`, produção na branch `main`.
+- Root Directory: `Frontend`; framework Next.js; Node.js 26.x.
+- Nenhuma variável de ambiente cadastrada no projeto.
+
+O responsável informou que já existe backend hospedado. O próximo passo depende
+dos endereços HTTPS reais de backend, Piper e Whisper; validar as rotas nesses
+endereços antes de configurar as variáveis e criar o preview. Não substituir os
+serviços por respostas simuladas. Nenhum deploy novo foi publicado, serviço pago
+contratado ou configuração de produção alterada nesta inspeção.
+
+O login da CLI e os metadados locais ficam fora do Git. Nunca versionar `.vercel/`
+ou arquivos `.env*.local`.

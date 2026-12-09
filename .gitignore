@@ -38,3 +38,6 @@ rag/.venv-stt/
 Dados-RAG/vetor-v3/
 Back-end/data/
 logs/
+# Metadados e credenciais locais da Vercel
+.vercel/
+.env*.local
