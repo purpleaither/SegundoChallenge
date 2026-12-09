@@ -413,7 +413,7 @@ export default function Page() {
                       </span>
                       {m.role === "assistant" && <ReplyAudio speech={audio} id={`reply-${i}`} text={speechText(m.fala ?? [m.text, m.apoio].filter(Boolean).join("\n\n"))} label={`resposta ${i + 1}`} />}
                       {m.role === "assistant" && !m.erro
-                        ? <AssistantMessage text={m.text} programas={m.programas} notice={m.aviso} sources={m.fontes} support={m.apoio} failed={m.status === "erro_api"} degraded={m.status === "sucesso_degradado" || m.status === "sucesso_degradado_com_encaminhamento_ajuda"} animate={m.animate} onProgress={followTyping} onDone={() => finishTyping(i)} />
+                        ? <AssistantMessage text={m.text} programas={m.programas} notice={m.aviso} sources={m.fontes} support={m.apoio} failed={m.status === "erro_api"} animate={m.animate} onProgress={followTyping} onDone={() => finishTyping(i)} />
                         : <div className={`bubble ${m.erro ? "error" : ""}`}>{m.text}</div>}
 
                     </div>
