@@ -35,6 +35,8 @@ services:
       dockerfile: Back-end/Dockerfile
     environment:
       OLLAMA_URL: http://ollama:11434
+      OLLAMA_EMBED_TIMEOUT: ${OLLAMA_EMBED_TIMEOUT:-15}
+      CHROMA_LOCAL_PATH: /app/rag/chroma_db
       CORS_ORIGINS: http://localhost:3000
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
@@ -45,6 +47,8 @@ services:
       LOG_CLIENT_IP_MODE: ${LOG_CLIENT_IP_MODE:-omit}
     volumes:
       - chroma-v3:/app/index
+      - chroma-local:/app/rag/chroma_db
+      - chroma-onnx-cache:/home/app/.cache/chroma
       - backend-data:/app/data
       - backend-logs:/app/logs
     ports:
@@ -91,5 +95,7 @@ services:
 volumes:
   ollama:
   chroma-v3:
+  chroma-local:
+  chroma-onnx-cache:
   backend-data:
   backend-logs:
