@@ -188,3 +188,17 @@ não devem ser comparados como equivalentes. O registro anterior de 105,7 s era
 um caso de indisponibilidade; essas amostras não estabelecem uma média ou SLA.
 O ajuste foi publicado no backend dpl_Frdsxzjpy2zcNPMmVudjmQhD3Jsr.
 A interface e seus endereços não mudaram.
+
+
+Correção de concorrência (09/12/2026): o bloqueio global exclusivo foi
+substituído por até quatro execuções por processo, com espera de até cinco
+segundos por vaga. Somente o ciclo de acesso ao Chroma permanece serializado,
+para evitar conflito entre criação, busca e fechamento do cliente compartilhado.
+A saturação das quatro vagas ainda pode retornar HTTP 429.
+
+O teste unitário `test_pipeline_concurrency.py` verifica duas execuções
+simultâneas com resultados isolados. Na publicação
+`dpl_AwyoEnPermP78FMep8k9J5ZYZfmQ`, duas perguntas simultâneas retornaram
+HTTP 200 em 60,53 s e 94,55 s, ambos em `sucesso_degradado`, com quatro
+fontes, sem erro de ocupação. Isso valida a remoção
+do bloqueio exclusivo, mas não resolve a latência dos provedores.

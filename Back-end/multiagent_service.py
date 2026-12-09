@@ -26,7 +26,7 @@ from observabilidade import (
     should_include_stacktrace,
 )
 
-lock = threading.Lock()
+lock = threading.BoundedSemaphore(4)
 
 
 class PipelineUnavailable(Exception):
@@ -62,7 +62,7 @@ def execute_pipeline(question: str) -> dict:
         )
         raise PipelineUnavailable('Assistente indisponível. A configuração do serviço precisa ser concluída.')
     wait_start = time.perf_counter()
-    if not lock.acquire(blocking=False):
+    if not lock.acquire(timeout=5):
         log_event(
             "application",
             "pipeline_lock_busy",

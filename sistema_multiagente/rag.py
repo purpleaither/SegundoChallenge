@@ -1,6 +1,8 @@
 """Integração do sistema multiagente com a base oficial em Dados-RAG (KnowledgeBase / ChromaDB local)."""
 
 import re
+import threading
+from functools import wraps
 import sys
 import time
 import unicodedata
@@ -97,6 +99,19 @@ def _emitir_metrica_rag(metrica: dict) -> None:
         collector.record_rag_search(metrica)
 
 
+_retrieval_lock = threading.RLock()
+
+
+def _serialized_retrieval(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        # Chroma shares clients by path; protect creation, search and close.
+        with _retrieval_lock:
+            return fn(*args, **kwargs)
+    return wrapped
+
+
+@_serialized_retrieval
 def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
     """Consulta KnowledgeBase (bge-m3/Ollama) se disponível; caso contrário, usa o ChromaDB local."""
     mapa = _mapa_programas()
