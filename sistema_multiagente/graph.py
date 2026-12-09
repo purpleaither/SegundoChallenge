@@ -70,7 +70,7 @@ else:
 
 
 def rotear_pos_guardrail(state: EstadoSistema) -> str:
-    """Encerra se fora de escopo/erro; em modo degradado vai direto ao RAG; senão segue ReWOO ou Padrão."""
+    """Encerra se fora de escopo/erro; vai direto ao RAG em modo degradado ou se o perfil já foi extraído."""
     if (
         not state.get("dentro_do_escopo")
         or state.get("status_api") in (STATUS_ERRO_API, STATUS_BLOQUEADO, STATUS_ENCAMINHAMENTO_AJUDA)
@@ -80,6 +80,8 @@ def rotear_pos_guardrail(state: EstadoSistema) -> str:
         return "retriever"
     if state.get("padrao_execucao") == "rewoo":
         return "rewoo_planner"
+    if state.get("perfil_extraido"):
+        return "retriever"
     return "extrator_perfil"
 
 

@@ -33,6 +33,72 @@ def corpus_fingerprint() -> str:
     return digest.hexdigest()
 
 
+def local_corpus_fingerprint() -> str:
+    digest = hashlib.sha256(DATASET_VERSION.encode())
+    folder = ROOT / 'Dados-RAG'
+    paths = [
+        folder / 'programas_sociais_legislacao_links_oficiais.csv',
+        folder / 'RAG' / 'dataset.py',
+    ]
+    for path in paths:
+        digest.update(str(path.relative_to(folder)).encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def ensure_local_fallback_index(*, raise_on_error: bool = False) -> None:
+    """Pré-aquece o índice local ChromaDB e o cache ONNX fora do caminho crítico HTTP."""
+    configure_logging(service='guia-backend')
+    start = time.perf_counter()
+    with correlation_scope(source='bootstrap'):
+        fingerprint = local_corpus_fingerprint()
+        fp_prefix = fingerprint[:12]
+        try:
+            from sistema_multiagente.rag import PASTA_CHROMA_LOCAL, aquecer_colecao_local
+
+            PASTA_CHROMA_LOCAL.mkdir(parents=True, exist_ok=True)
+            marker = PASTA_CHROMA_LOCAL / '.guia-local-sha256'
+            marker_ok = marker.exists() and marker.read_text(encoding='utf-8').strip() == fingerprint
+            chunks_count = aquecer_colecao_local(forcar_reindexacao=not marker_ok)
+            if not marker_ok:
+                marker.write_text(fingerprint, encoding='utf-8')
+            log_event(
+                'application',
+                'rag_local_bootstrap',
+                component='Back-end.bootstrap',
+                engine='chromadb_local_fallback',
+                corpus_fingerprint_prefix=fp_prefix,
+                already_ready=marker_ok,
+                reindexed=not marker_ok,
+                chunks_count=chunks_count,
+                duration_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                status='ready' if marker_ok else 'reindexed',
+            )
+            print('Índice RAG local (fallback ONNX) pronto.', flush=True)
+        except Exception as exc:
+            log_event(
+                'application',
+                'rag_local_bootstrap_warning',
+                component='Back-end.bootstrap',
+                level='WARNING',
+                engine='chromadb_local_fallback',
+                error_category='rag_unavailable',
+                status='skipped',
+                duration_ms=round((time.perf_counter() - start) * 1000.0, 2),
+            )
+            log_event(
+                'error',
+                'rag_local_bootstrap_error',
+                component='Back-end.bootstrap',
+                level='WARNING',
+                error_type=type(exc).__name__,
+                error_category='rag_unavailable',
+                message_sanitized=sanitizar_mensagem_erro(exc),
+            )
+            if raise_on_error:
+                raise
+
+
 def ensure_index() -> None:
     configure_logging(service='guia-backend')
     start = time.perf_counter()
@@ -61,6 +127,7 @@ def ensure_index() -> None:
                     status='ready',
                 )
                 print('Índice RAG atual pronto.', flush=True)
+                ensure_local_fallback_index(raise_on_error=False)
                 return
             subprocess.run([sys.executable, str(ROOT / 'Dados-RAG/RAG/ingestao.py')], cwd=ROOT, check=True)
             marker.write_text(fingerprint)
@@ -80,6 +147,7 @@ def ensure_index() -> None:
                 duration_ms=round((time.perf_counter() - start) * 1000.0, 2),
                 status='reindexed',
             )
+            ensure_local_fallback_index(raise_on_error=False)
         except Exception as exc:
             log_event(
                 'error',

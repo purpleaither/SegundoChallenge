@@ -996,5 +996,382 @@ class Camadas3e4DegradacaoPipelineTests(unittest.TestCase):
         self.assertNotIn("*Base legal:", regras)
 
 
+class RagOtimizacaoECacheTests(unittest.TestCase):
+    def setUp(self) -> None:
+        rag.resetar_cache_rag()
+
+    def tearDown(self) -> None:
+        rag.resetar_cache_rag()
+
+    def test_knowledge_base_e_reutilizado_entre_buscas_e_reiniciado_se_path_mudar(self) -> None:
+        import tempfile
+
+        instancias: list[MagicMock] = []
+        chamadas_search: list[dict] = []
+
+        class _FakeKB:
+            def __init__(self, path=None) -> None:
+                self.path = path
+                self.closed = False
+                self._last_search_metrics = {
+                    "query_expanded": False,
+                    "similarity_threshold": 0.45,
+                    "embedding_ms": 12.5,
+                    "chromadb_query_ms": 4.2,
+                    "raw_chunks_count": 1,
+                    "filtered_chunks_count": 1,
+                }
+                instancias.append(self)
+
+            def search(self, question: str, limit: int = 4, min_similarity: float | None = None):
+                chamadas_search.append(
+                    {"question": question, "limit": limit, "min_similarity": min_similarity}
+                )
+                return [
+                    {
+                        "program_id": "bolsa-familia",
+                        "program_name": "Bolsa Família",
+                        "agency_id": "MDS",
+                        "text": "Transferência de renda.",
+                        "similarity": 0.62,
+                    }
+                ]
+
+            def close(self) -> None:
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            path1 = Path(tmp1)
+            path2 = Path(tmp2)
+            with (
+                patch.object(rag, "KnowledgeBase", _FakeKB),
+                patch.object(rag, "VECTOR_DB_PATH", path1),
+            ):
+                r1 = rag._buscar_trechos_brutos("bolsa familia", k=8)
+                r2 = rag._buscar_trechos_brutos("auxilio gas", k=8)
+                self.assertEqual(len(instancias), 1)
+                self.assertFalse(instancias[0].closed)
+                self.assertEqual(r1[0]["motor"], rag.MOTOR_PRIMARIO)
+                self.assertEqual(r2[0]["motor"], rag.MOTOR_PRIMARIO)
+                self.assertEqual(chamadas_search[0]["min_similarity"], rag.LIMIAR_SIMILARIDADE_PRIMARIO_PADRAO)
+
+            with (
+                patch.object(rag, "KnowledgeBase", _FakeKB),
+                patch.object(rag, "VECTOR_DB_PATH", path2),
+            ):
+                rag._buscar_trechos_brutos("bpc", k=8)
+                self.assertEqual(len(instancias), 2)
+                self.assertTrue(instancias[0].closed)
+
+    def test_recuperar_documentos_prioriza_query_enriquecida_em_busca_unica_sem_fallback(self) -> None:
+        consultas: list[tuple[str, bool]] = []
+
+        def _fake_buscar(pergunta: str, k: int = 16, *, limiar_primario=None, permitir_fallback_local=True):
+            consultas.append((pergunta, permitir_fallback_local))
+            return [
+                {
+                    "texto": f"Doc {i}",
+                    "similaridade": 0.70 - i * 0.02,
+                    "motor": rag.MOTOR_PRIMARIO,
+                    "meta": {
+                        "arquivo": f"prog-{i}",
+                        "programa": f"Programa {i}",
+                        "orgao": "MDS",
+                        "esfera": "Federal",
+                        "categoria": "Assistência Social",
+                        "fonte": "Fonte",
+                        "url": "https://www.gov.br/teste",
+                    },
+                }
+                for i in range(4)
+            ]
+
+        with patch.object(rag, "_buscar_trechos_brutos", side_effect=_fake_buscar):
+            out = rag.recuperar_documentos_com_perfil(
+                "preciso de ajuda",
+                {"resumo_situacao": "Família de baixa renda", "palavras_chave_busca": ["Bolsa Família"]},
+                k=4,
+            )
+
+        self.assertEqual(len(consultas), 1)
+        self.assertIn("Bolsa Família", consultas[0][0])
+        self.assertTrue(consultas[0][1])
+        self.assertEqual(len(out["programas"]), 4)
+
+    def test_recuperar_documentos_complementar_nao_mistura_scores_nem_dispara_fallback_com_primario_ativo(self) -> None:
+        chamadas: list[tuple[str, bool]] = []
+
+        def _fake_buscar(pergunta: str, k: int = 16, *, limiar_primario=None, permitir_fallback_local=True):
+            chamadas.append((pergunta, permitir_fallback_local))
+            if len(chamadas) == 1:
+                return [
+                    {
+                        "texto": "Doc primario",
+                        "similaridade": 0.55,
+                        "motor": rag.MOTOR_PRIMARIO,
+                        "meta": {
+                            "arquivo": "bolsa-familia",
+                            "programa": "Bolsa Família",
+                            "orgao": "MDS",
+                            "esfera": "Federal",
+                            "categoria": "Assistência Social",
+                            "fonte": "Fonte",
+                            "url": "https://www.gov.br/bf",
+                        },
+                    }
+                ]
+            return []
+
+        with patch.object(rag, "_buscar_trechos_brutos", side_effect=_fake_buscar):
+            out = rag.recuperar_documentos_com_perfil(
+                "bolsa",
+                {"palavras_chave_busca": ["Bolsa Família", "transferência de renda"]},
+                k=4,
+            )
+
+        self.assertEqual(len(chamadas), 2)
+        self.assertTrue(chamadas[0][1])
+        self.assertFalse(chamadas[1][1])
+        self.assertEqual([p["meta"]["arquivo"] for p in out["programas"]], ["bolsa-familia"])
+
+        # Mesmo em mesclagem mista (ex.: ReWOO), bge-m3 nunca é sobrescrito ou superado por score cru local
+        destino = {
+            "bolsa-familia": {
+                "similaridade": 0.54,
+                "motor": rag.MOTOR_PRIMARIO,
+                "meta": {"arquivo": "bolsa-familia"},
+            }
+        }
+        rag._mesclar_trechos_por_motor(
+            destino,
+            {
+                "bolsa-familia": {
+                    "similaridade": 0.89,
+                    "motor": rag.MOTOR_FALLBACK_LOCAL,
+                    "meta": {"arquivo": "bolsa-familia"},
+                },
+                "outro-local": {
+                    "similaridade": 0.91,
+                    "motor": rag.MOTOR_FALLBACK_LOCAL,
+                    "meta": {"arquivo": "outro-local"},
+                },
+            },
+        )
+        self.assertEqual(destino["bolsa-familia"]["motor"], rag.MOTOR_PRIMARIO)
+        ordenados = rag._ordenar_programas(destino.values())
+        self.assertEqual([p["meta"]["arquivo"] for p in ordenados], ["bolsa-familia", "outro-local"])
+
+    def test_executar_buscas_rewoo_reaproveita_trechos_em_memoria_quando_filtro_categoria_vazio(self) -> None:
+        chamadas: list[str] = []
+
+        def _fake_buscar(pergunta: str, k: int = 16, *, limiar_primario=None, permitir_fallback_local=True):
+            chamadas.append(pergunta)
+            return [
+                {
+                    "texto": "Doc energia",
+                    "similaridade": 0.68,
+                    "motor": rag.MOTOR_PRIMARIO,
+                    "meta": {
+                        "arquivo": "tarifa-social",
+                        "programa": "Tarifa Social de Energia Elétrica",
+                        "orgao": "ANEEL",
+                        "esfera": "Federal",
+                        "categoria": "Energia",
+                        "fonte": "Fonte",
+                        "url": "https://www.gov.br/aneel",
+                    },
+                }
+            ]
+
+        with patch.object(rag, "_buscar_trechos_brutos", side_effect=_fake_buscar):
+            out = rag.executar_buscas_rewoo(
+                "conta de luz alta",
+                None,
+                passos=[
+                    {
+                        "id_evidencia": "#E1",
+                        "foco_necessidade": "energia",
+                        "query_busca": "Tarifa Social energia eletrica",
+                        "categoria": "Categoria Inexistente",
+                    }
+                ],
+                k_por_passo=1,
+                k_total=1,
+            )
+
+        self.assertEqual(chamadas, ["Tarifa Social energia eletrica"])
+        self.assertEqual(len(out["programas"]), 1)
+
+    def test_aquecer_colecao_local_indexa_e_executa_consulta_warmup(self) -> None:
+        fake_col = MagicMock()
+        fake_col.count.return_value = 168
+        with patch.object(rag, "_abrir_colecao_local", return_value=fake_col) as mock_abrir:
+            total = rag.aquecer_colecao_local(forcar_reindexacao=True)
+
+        self.assertEqual(total, 168)
+        mock_abrir.assert_called_once_with(forcar_reindexacao=True)
+        fake_col.query.assert_called_once()
+
+
+class OtimizacaoLlmSchemaPromptTests(unittest.TestCase):
+    def setUp(self) -> None:
+        config.resetar_circuit_breaker()
+
+    def tearDown(self) -> None:
+        config.resetar_circuit_breaker()
+
+    def test_obter_llm_configura_thinking_level_max_output_tokens_e_faz_clamping_seguro(self) -> None:
+        with patch.dict(os.environ, {"GOOGLE_API_KEY": "chave-teste"}, clear=False):
+            modelos_rapido, _, timeout_rapido = config.cadeia_modelos_agente("guardrail")
+            self.assertEqual(modelos_rapido[0], "gemini-3.5-flash-lite")
+            self.assertLessEqual(timeout_rapido, 30)
+
+            modelos_analitico, _, timeout_analitico = config.cadeia_modelos_agente("analista_elegibilidade")
+            self.assertEqual(modelos_analitico[0], "gemini-4-hydrogen")
+            self.assertLessEqual(timeout_analitico, 40)
+
+            llm_fast = config.obter_llm(
+                "gemini-3.5-flash-lite",
+                temperature=0.0,
+                timeout=20,
+                thinking_level="minimal",
+                max_output_tokens=1536,
+            )
+            self.assertEqual(llm_fast.thinking_level, "minimal")
+            self.assertEqual(llm_fast.max_output_tokens, 1536)
+
+            # gemini-4-hydrogen não aceita 'minimal' -> deve normalizar para 'low'
+            llm_hydrogen = config.obter_llm(
+                "gemini-4-hydrogen",
+                temperature=0.0,
+                timeout=30,
+                thinking_level="minimal",
+                max_output_tokens=3072,
+            )
+            self.assertEqual(llm_hydrogen.thinking_level, "low")
+            self.assertEqual(llm_hydrogen.max_output_tokens, 3072)
+
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_THINKING_LEVEL_ANALITICO": "medium",
+                "LLM_MAX_OUTPUT_TOKENS_ANALITICO": "4096",
+            },
+            clear=False,
+        ):
+            lvl, budget, max_tok = config._resolver_opcoes_geracao_tier(config.TIER_ANALITICO)
+        self.assertEqual(lvl, "medium")
+        self.assertIsNone(budget)
+        self.assertEqual(max_tok, 4096)
+
+    def test_hidratar_analise_elegibilidade_preenche_orgao_e_base_legal_do_csv(self) -> None:
+        # AvaliacaoPrograma aceita omissão de orgao_responsavel, base_legal e observacoes_documentais
+        item_minimo = AvaliacaoPrograma(
+            nome_programa="Bolsa Família",
+            status_elegibilidade="potencialmente_elegivel",
+            criterios_atendidos=["baixa renda"],
+            criterios_pendentes_ou_impeditivos=["inscrição no CadÚnico"],
+        )
+        analise = AnaliseElegibilidade(
+            programas_avaliados=[item_minimo],
+            resumo_parecer="Potencial elegibilidade.",
+        )
+        hidratada = rag.hidratar_analise_elegibilidade(analise.model_dump())
+        avaliado = hidratada["programas_avaliados"][0]
+        self.assertEqual(avaliado["orgao_responsavel"], "MDS")
+        self.assertIn("Lei nº 14.601/2023", avaliado["base_legal"])
+
+        # Valores explícitos preenchidos pelo chamador são preservados
+        item_explicito = AvaliacaoPrograma(
+            nome_programa="Bolsa Família",
+            orgao_responsavel="Órgão Custom",
+            status_elegibilidade="potencialmente_elegivel",
+            base_legal="Norma Custom",
+        )
+        hidratada_exp = rag.hidratar_analise_elegibilidade(
+            AnaliseElegibilidade(programas_avaliados=[item_explicito], resumo_parecer="Ok").model_dump()
+        )
+        self.assertEqual(hidratada_exp["programas_avaliados"][0]["orgao_responsavel"], "Órgão Custom")
+        self.assertEqual(hidratada_exp["programas_avaliados"][0]["base_legal"], "Norma Custom")
+
+    def test_montar_contexto_compacto_preserva_ancoras_ria02_e_remove_fontes_duplicadas(self) -> None:
+        import re
+
+        ctx = rag.montar_contexto(
+            [
+                {
+                    "texto": "trecho",
+                    "similaridade": 0.72,
+                    "motor": rag.MOTOR_PRIMARIO,
+                    "meta": {
+                        "arquivo": "bolsa-familia",
+                        "programa": "Bolsa Família",
+                        "orgao": "MDS",
+                        "esfera": "Federal",
+                        "categoria": "Transferência de renda",
+                        "fonte": "Cartilha",
+                        "url": "https://www.gov.br/mds",
+                    },
+                }
+            ]
+        )
+        self.assertIn("=== DOCUMENTO 1 (similaridade: 0.72) ===", ctx)
+        self.assertTrue(re.search(r"^Programa oficial:\s*Bolsa Família$", ctx, flags=re.MULTILINE))
+        self.assertIn("Órgão responsável: MDS", ctx)
+        self.assertIn("## Público e critérios", ctx)
+        self.assertIn("## Legislação", ctx)
+        self.assertNotIn("## Fontes", ctx)
+        self.assertNotIn("URL da fonte principal:", ctx)
+        self.assertNotIn("URL oficial:", ctx)
+
+    def test_comunicador_exclui_programas_inelegiveis_do_prompt(self) -> None:
+        docs = [
+            "=== DOCUMENTO 1 (similaridade: 0.75) ===\nPrograma oficial: Bolsa Família\nÓrgão responsável: MDS\n## Público e critérios\nFamílias de baixa renda.",
+            "=== DOCUMENTO 2 (similaridade: 0.60) ===\nPrograma oficial: Programa Cisternas\nÓrgão responsável: MDS\n## Público e critérios\nFamílias rurais no semiárido.",
+        ]
+        analise = {
+            "programas_avaliados": [
+                {
+                    "nome_programa": "Bolsa Família",
+                    "orgao_responsavel": "MDS",
+                    "status_elegibilidade": "potencialmente_elegivel",
+                    "criterios_atendidos": ["baixa renda"],
+                    "criterios_pendentes_ou_impeditivos": ["confirmar CadÚnico"],
+                    "base_legal": "Lei nº 14.601/2023",
+                    "observacoes_documentais": "",
+                },
+                {
+                    "nome_programa": "Programa Cisternas",
+                    "orgao_responsavel": "MDS",
+                    "status_elegibilidade": "inelegivel",
+                    "criterios_atendidos": [],
+                    "criterios_pendentes_ou_impeditivos": ["não reside em zona rural"],
+                    "base_legal": "Lei nº 12.873/2013",
+                    "observacoes_documentais": "",
+                },
+            ],
+            "resumo_parecer": "Bolsa Família é o programa pertinente.",
+        }
+        estado = {
+            **graph.estado_inicial("Moro na cidade, estou desempregada com 2 filhos"),
+            "documentos_encontrados": docs,
+            "analise_elegibilidade": analise,
+        }
+        prompts_enviados: list[str] = []
+
+        def _fake_texto(agente, sys_p, usr_p):
+            prompts_enviados.append(usr_p)
+            return "**Bolsa Família**\n\n**Próximos passos práticos**\n1. Ir ao CRAS.", "gemini-3.5-flash-lite"
+
+        with patch.object(agents, "invocar_texto", side_effect=_fake_texto):
+            out = agents.agente_comunicador(estado)
+
+        self.assertEqual(out["status_api"], STATUS_SUCESSO)
+        self.assertEqual(len(prompts_enviados), 1)
+        self.assertIn("Bolsa Família", prompts_enviados[0])
+        self.assertNotIn("Programa Cisternas", prompts_enviados[0])
+        self.assertNotIn("semiárido", prompts_enviados[0])
+
+
 if __name__ == "__main__":
     unittest.main()

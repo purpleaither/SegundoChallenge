@@ -318,6 +318,78 @@ class RespostaDuplaBeneficiosEAjudaTests(unittest.TestCase):
         self.assertIn("188", estado["mensagem_apoio"])
         self.assertIn("188", estado["resposta_final"])
 
+    def test_guardrail_com_perfil_integrado_pula_extrator_e_preserva_resposta_dupla(self) -> None:
+        frase = "sou mae solteira tenho 3 filhos, desempregada, nao aguento mais quero morrer"
+        perfil_integrado = PerfilSocioeconomico(
+            resumo_situacao="Mãe solo desempregada com 3 filhos.",
+            situacao_trabalho="desempregada",
+            composicao_familiar=["mãe solo", "3 filhos/crianças"],
+            palavras_chave_busca=["Bolsa Família", "transferência de renda"],
+        )
+        validacao = ValidacaoEscopo(
+            eh_valido=True,
+            motivo="Relato socioeconômico válido com sinal crítico de autoextermínio.",
+            categoria_encaminhamento="autoexterminio",
+            padrao_execucao="padrao",
+            justificativa_padrao="Fluxo direto.",
+            perfil_extraido=perfil_integrado,
+        )
+        analise = AnaliseElegibilidade(
+            programas_avaliados=[],
+            resumo_parecer="Potencial elegibilidade para Bolsa Família.",
+        )
+        agentes_chamados: list[str] = []
+
+        def _fake_structured(agente, schema, *args):
+            agentes_chamados.append(agente)
+            if agente == "guardrail":
+                return validacao, "gemini-3.5-flash-lite"
+            if agente == "analista_elegibilidade":
+                return analise, "gemini-4-hydrogen"
+            raise AssertionError(f"Agente inesperado: {agente}")
+
+        doc_mock = ["=== DOCUMENTO 1 (similaridade: 0.85) ===\nPrograma oficial: Bolsa Família\nÓrgão responsável: MDS"]
+        texto_beneficios = (
+            "Você pode ter direito ao **Bolsa Família** (MDS).\n\n"
+            "**Próximos passos práticos**\n1. Procure o CRAS."
+        )
+        with (
+            patch.object(agents, "invocar_estruturado", side_effect=_fake_structured),
+            patch.object(
+                agents,
+                "recuperar_documentos_com_perfil",
+                return_value={"query_busca": "Bolsa Família", "documentos": doc_mock},
+            ) as mock_rag,
+            patch.object(agents, "invocar_texto", return_value=(texto_beneficios, "gemini-3.5-flash-lite")),
+        ):
+            estado = graph.executar_fluxo(frase)
+
+        self.assertEqual(agentes_chamados, ["guardrail", "analista_elegibilidade"])
+        self.assertNotIn("extrator_perfil", estado["modelos_utilizados"])
+        mock_rag.assert_called_once_with(frase, perfil_integrado.model_dump())
+        self.assertEqual(estado["status_api"], STATUS_SUCESSO_COM_ENCAMINHAMENTO_AJUDA)
+        self.assertIn("Bolsa Família", estado["resposta_beneficios"])
+        self.assertIn("188", estado["mensagem_apoio"])
+
+    def test_rotear_pos_guardrail_usa_extrator_quando_perfil_ausente_e_atalho_quando_presente(self) -> None:
+        base = {
+            **graph.estado_inicial("Estou desempregada com 2 filhos"),
+            "dentro_do_escopo": True,
+            "padrao_execucao": "padrao",
+            "status_api": STATUS_EM_PROCESSAMENTO,
+        }
+        self.assertEqual(graph.rotear_pos_guardrail({**base, "perfil_extraido": None}), "extrator_perfil")
+        self.assertEqual(
+            graph.rotear_pos_guardrail({**base, "perfil_extraido": {"resumo_situacao": "Desempregada"}}),
+            "retriever",
+        )
+        self.assertEqual(
+            graph.rotear_pos_guardrail(
+                {**base, "padrao_execucao": "rewoo", "perfil_extraido": {"resumo_situacao": "Multifacetado"}}
+            ),
+            "rewoo_planner",
+        )
+
 
 class EncaminhamentoIsoladoEBloqueiosTests(unittest.TestCase):
     def test_crise_isolada_sem_contexto_socioeconomico_retorna_apenas_ajuda(self) -> None:

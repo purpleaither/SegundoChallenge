@@ -101,6 +101,7 @@ ALLOWED_FIELDS_BY_CHANNEL: dict[str, frozenset[str]] = {
         {
             # Lifecycle / config / bootstrap
             "multiagent_configured",
+            "multiagent_warmed_up",
             "gemini_configured",
             "fallback_providers",
             "vector_db_exists",
@@ -176,6 +177,8 @@ ALLOWED_FIELDS_BY_CHANNEL: dict[str, frozenset[str]] = {
             "query_expanded",
             "top_k",
             "similarity_threshold",
+            "primary_attempt_ms",
+            "fallback_init_ms",
             "embedding_ms",
             "chromadb_query_ms",
             "raw_chunks_count",
