@@ -2464,6 +2464,20 @@ html[data-high-contrast="true"] .response-sources a { color: #ffed00; }
   border-radius: 12px; background: #edf4ff; color: #183859;
 }
 .support-message > h2 { font-size: 1em; margin: 0 0 10px; }
+.degraded-badge {
+  display: inline-flex;
+  align-items: center;
+  margin: 0 0 8px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid #d4a72c;
+  background: #fff8db;
+  color: #5c4200;
+  font-size: calc(14px * var(--text-scale, 1));
+  font-weight: 600;
+}
+html[data-night-mode="true"]:not([data-high-contrast="true"]) .degraded-badge { background: #332914; border-color: #c89d28; color: #f7dfa0; }
+html[data-high-contrast="true"] .degraded-badge { background: #000; border-color: #ffed00; color: #ffed00; }
 html[data-night-mode="true"]:not([data-high-contrast="true"]) .support-message { background: #202c3b; border-color: #829fc4; color: #edf2f9; }
 html[data-night-mode="true"]:not([data-high-contrast="true"]) .markdown-answer a { color: #b9d5ff; }
 html[data-high-contrast="true"] .support-message { background: #000; border-color: #ffed00; color: #ffed00; }

@@ -4,10 +4,11 @@ import { useTypewriter } from '../hooks/use-typewriter';
 import MarkdownAnswer from './markdown-answer';
 import BenefitCard from './benefit-card';
 
-export default function AssistantMessage({ text, programas = [], notice, support, sources, failed = false, animate = false, onProgress, onDone }: { text: string; programas?: Programa[]; notice?: string; support?: string | null; sources?: Referencia[]; failed?: boolean; animate?: boolean; onProgress?: () => void; onDone?: () => void }) {
+export default function AssistantMessage({ text, programas = [], notice, support, sources, failed = false, degraded = false, animate = false, onProgress, onDone }: { text: string; programas?: Programa[]; notice?: string; support?: string | null; sources?: Referencia[]; failed?: boolean; degraded?: boolean; animate?: boolean; onProgress?: () => void; onDone?: () => void }) {
   const { visibleText, done } = useTypewriter(text, animate, { onProgress, onDone });
   const references = sources ?? programas.filter(p => p.url).map(p => ({ id: p.programa, title: p.titulo, url: p.url! }));
   return <>
+    {degraded && !failed && <p className="degraded-badge" role="status">Orientação em modo simplificado</p>}
     {text && <div className={`bubble ${failed ? 'error' : ''}`}><MarkdownAnswer text={visibleText} /></div>}
     {done && <>
       {support && <section className="support-message" aria-label="Orientação adicional de apoio">
