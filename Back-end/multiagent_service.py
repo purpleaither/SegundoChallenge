@@ -47,6 +47,54 @@ def configured() -> bool:
     )
 
 
+def warmup_pipeline() -> bool:
+    """Pré-importa o grafo multiagente e aquece caches locais fora do caminho crítico da 1ª requisição."""
+    try:
+        import sistema_multiagente.graph  # noqa: F401
+        from sistema_multiagente.rag import (
+            VECTOR_DB_PATH,
+            _mapa_programas,
+            _obter_knowledge_base,
+        )
+
+        _mapa_programas()
+        if VECTOR_DB_PATH.exists():
+            try:
+                _obter_knowledge_base()
+            except Exception:
+                pass
+        return True
+    except Exception as error:
+        log_event(
+            "application",
+            "multiagent_warmup_warning",
+            component="Back-end.multiagent_service",
+            level="WARNING",
+            error_category="unexpected",
+            status="skipped",
+        )
+        log_event(
+            "error",
+            "multiagent_warmup_error",
+            component="Back-end.multiagent_service",
+            level="WARNING",
+            error_type=type(error).__name__,
+            error_category="unexpected",
+            message_sanitized=sanitizar_mensagem_erro(error),
+        )
+        return False
+
+
+def shutdown_pipeline() -> None:
+    """Fecha com segurança o cliente KnowledgeBase cacheado pelo multiagente no encerramento."""
+    rag_mod = sys.modules.get("sistema_multiagente.rag")
+    if rag_mod is not None and hasattr(rag_mod, "fechar_knowledge_base"):
+        try:
+            rag_mod.fechar_knowledge_base()
+        except Exception:
+            pass
+
+
 def execute_pipeline(question: str) -> dict:
     if not configured():
         log_event(
@@ -76,8 +124,9 @@ def execute_pipeline(question: str) -> dict:
     collector = ExecutionMetricsCollector(lock_wait_ms=lock_wait_ms)
     token = bind_metrics_collector(collector)
     try:
-        from sistema_multiagente.graph import executar_fluxo
-        return executar_fluxo(question)
+        import sistema_multiagente.graph as graph_module
+
+        return graph_module.executar_fluxo(question)
     except PipelineUnavailable:
         raise
     except Exception as error:

@@ -123,5 +123,89 @@ class HttpPipelineTests(unittest.TestCase):
         self.assertEqual(body['sources'][0]['id'], self.benefit.id)
         self.assertEqual(body['benefits'], [])
 
+    def test_padrao_route_skips_extrator_perfil_when_guardrail_returns_profile(self):
+        calls = []
+        validation = ValidacaoEscopo(
+            eh_valido=True,
+            motivo='Consulta direta.',
+            padrao_execucao='padrao',
+            justificativa_padrao='Fluxo padrão com perfil integrado.',
+            perfil_extraido=self.profile,
+        )
+        analysis_minima = AnaliseElegibilidade(
+            resumo_parecer='Confirme os critérios no órgão responsável.',
+            programas_avaliados=[
+                AvaliacaoPrograma(
+                    nome_programa='Bolsa Família',
+                    status_elegibilidade='criterio_nao_especificado_na_base',
+                )
+            ],
+        )
+
+        def structured(agent, schema, *args):
+            calls.append(agent)
+            if agent == 'guardrail':
+                return validation, 'gemini-3.5-flash-lite'
+            if agent == 'analista_elegibilidade':
+                return analysis_minima, 'gemini-4-hydrogen'
+            raise AssertionError(f'Agente inesperado: {agent}')
+
+        def text(agent, *args):
+            calls.append(agent)
+            return '**Bolsa Família**\n\n**Próximos passos práticos**\n1. Ir ao CRAS.', 'gemini-3.5-flash-lite'
+
+        with (
+            patch.object(agents, 'invocar_estruturado', side_effect=structured),
+            patch.object(agents, 'invocar_texto', side_effect=text),
+            patch.object(
+                agents,
+                'recuperar_documentos_com_perfil',
+                return_value={'query_busca': 'Renda', 'documentos': self.docs},
+            ),
+            patch.object(main, 'execute_pipeline', side_effect=graph.executar_fluxo),
+        ):
+            response = self.post()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(calls, ['guardrail', 'analista_elegibilidade', 'comunicador'])
+        body = response.json()
+        self.assertEqual(body['status'], 'sucesso')
+        self.assertEqual(body['benefits'][0]['id'], self.benefit.id)
+
+    def test_lifespan_warmup_runs_when_configured_and_is_safe_without_api_key(self):
+        from observabilidade import reset_logging
+
+        try:
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        'GOOGLE_API_KEY': '',
+                        'GEMINI_API_KEY': '',
+                        'LLM_FALLBACK_ORDER': '',
+                        'LOG_ENABLED': 'false',
+                    },
+                    clear=False,
+                ),
+                patch.object(main, 'configured', return_value=False),
+                patch.object(main, 'warmup_pipeline') as mock_warmup,
+            ):
+                with TestClient(main.app) as client_off:
+                    self.assertEqual(client_off.get('/api/health').status_code, 200)
+                mock_warmup.assert_not_called()
+                # warmup_pipeline também deve ser seguro mesmo sem GOOGLE_API_KEY
+                self.assertTrue(service.warmup_pipeline())
+
+            with (
+                patch.dict(os.environ, {'LOG_ENABLED': 'false'}, clear=False),
+                patch.object(main, 'configured', return_value=True),
+                patch.object(main, 'warmup_pipeline', return_value=True) as mock_warmup_on,
+            ):
+                with TestClient(main.app) as client_on:
+                    self.assertEqual(client_on.get('/api/health').status_code, 200)
+                mock_warmup_on.assert_called_once()
+        finally:
+            reset_logging()
+
 
 if __name__=='__main__': unittest.main()

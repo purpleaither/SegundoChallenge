@@ -15,7 +15,15 @@ from fastapi import FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
-from multiagent_service import configured, execute_pipeline, response_from_state, PipelineUnavailable, PipelineBusy
+from multiagent_service import (
+    PipelineBusy,
+    PipelineUnavailable,
+    configured,
+    execute_pipeline,
+    response_from_state,
+    shutdown_pipeline,
+    warmup_pipeline,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -302,11 +310,14 @@ async def lifespan(_app: FastAPI):
         for item in os.getenv("LLM_FALLBACK_ORDER", "").split(",")
         if item.strip()
     ]
+    multiagent_ready = configured()
+    multiagent_warmed_up = warmup_pipeline() if multiagent_ready else False
     log_event(
         "application",
         "app_startup",
         component="Back-end.main",
-        multiagent_configured=configured(),
+        multiagent_configured=multiagent_ready,
+        multiagent_warmed_up=multiagent_warmed_up,
         gemini_configured=bool(os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")),
         fallback_providers=fallback_order,
         vector_db_exists=VECTOR_DB_PATH.exists(),
@@ -317,6 +328,13 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        shutdown_pipeline()
+        if get_knowledge_base.cache_info().currsize > 0:
+            try:
+                get_knowledge_base().close()
+            except Exception:
+                pass
+            get_knowledge_base.cache_clear()
         log_event(
             "application",
             "app_shutdown",
