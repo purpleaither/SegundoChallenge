@@ -1,13 +1,12 @@
 // Endereço da API atual (Back-end/main.py). O Next repassa /api/* para lá, então o navegador
 // fala só com o próprio frontend e não há problema de CORS.
-const BACKEND_URL = process.env.BACKEND_URL ?? 'http://127.0.0.1:8000'
-const STT_URL = process.env.STT_URL ?? 'http://127.0.0.1:8002'
-const TTS_URL = process.env.TTS_URL ?? 'http://127.0.0.1:8001'
+import { deploymentBackends } from './lib/deployment-config.mjs'
+const { BACKEND_URL, STT_URL, TTS_URL } = deploymentBackends()
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   // Gera um servidor enxuto em .next/standalone, usado pela imagem Docker
-  output: 'standalone',
+  ...(process.env.VERCEL === '1' ? {} : { output: 'standalone' }),
   // O padrão do proxy é 30 s; o Ollama em CPU (Docker) pode demorar mais que isso
   experimental: { proxyTimeout: 120_000 },
   async rewrites() {

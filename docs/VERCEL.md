@@ -1,0 +1,56 @@
+# Preparação da publicação na Vercel
+
+Base: main 30748c7d. Esta preparação ainda não representa um deploy publicado.
+
+## Frontend com serviços HTTPS externos
+
+No projeto da Vercel:
+
+- Framework: Next.js.
+- Root Directory: `Frontend` (respeitar maiúsculas, sem hífen). `Front-end` é outra pasta histórica.
+- Install: `npm ci`; Build: `npm run build`; Output: padrão do Next.js.
+- Configurar `BACKEND_URL`, `STT_URL`, `TTS_URL` com os endereços HTTPS reais da API,
+  Whisper e Piper. Se todos forem servidos por um gateway HTTPS, podem usar o mesmo
+  domínio, desde que ele encaminhe `/api/orientar`, `/api/stt` e `/api/tts` corretamente.
+- As variáveis são consumidas no build: alterar e fazer redeploy. Não usar NEXT_PUBLIC_.
+- O build na Vercel agora falha com uma mensagem clara se faltar um serviço ou se a
+  configuração ainda apontar para localhost. O comportamento local/Docker é preservado.
+
+Na API, configurar os provedores LLM e as dependências de RAG. Chaves do Gemini ou
+outro provedor ficam somente no backend. URLs não substituem credenciais do provedor.
+
+## Hospedagem de todo o sistema na Vercel
+
+A documentação atual oferece Services e Container Runtime em beta; não assumir que
+Docker Compose roda diretamente na Vercel. É necessário configurar cada serviço,
+rotas, portas, modelos, persistência do índice/cota e limites de memória/concurrency.
+Ollama, os pesos do Whisper e o estado local do ChromaDB exigem verificação específica.
+A arquitetura definitiva será escolhida após inspecionar o projeto/plano existente.
+Nenhuma contratação de serviço pago ou mudança de provedor foi feita nesta preparação.
+
+## Validação antes de considerar concluído
+
+1. `/` deve exibir o frontend correto, inclusive fonte e ferramentas de acessibilidade.
+2. `/api/health` e `/api/assistant/status` devem responder pela API de produção.
+3. Pergunta real deve retornar resposta com fontes, sem simulação ou acesso a localhost.
+4. `/api/tts/health` e `/api/stt/health` devem confirmar os motores de voz.
+5. Microfone: permitir, transcrever, revisar e enviar; leitura: tocar, pausar e repetir.
+6. Confirmar persistência necessária entre reinicializações e tratamento de falhas.
+
+Referências oficiais consultadas:
+- https://vercel.com/docs/services
+- https://vercel.com/docs/functions/runtimes/container
+- https://vercel.com/docs/functions/limitations
+
+## Diagnóstico do site existente (09/12/2026)
+
+Em https://segundochallenge.vercel.app/ a interface respondeu HTTP 200. O POST em
+`/api/orientar` respondeu HTTP 404 com `DNS_HOSTNAME_RESOLVED_PRIVATE`. As rotas de
+saúde esperadas da API, STT e TTS também retornaram 404. Isso é compatível com os
+rewrites atuais apontando para endereços privados/localhost em produção.
+
+A preparação atual está na branch local `deploy/vercel`. Foram executados 40 testes
+de frontend, typecheck e build com sucesso. Next.js foi atualizado de 16.4.3 para
+16.4.6; a instalação reportou zero vulnerabilidades na árvore de dependências.
+Não foram alteradas configurações remotas, contratado serviço nem publicado deploy.
+Acesso ao projeto Vercel e destinos reais dos serviços ainda são necessários.
