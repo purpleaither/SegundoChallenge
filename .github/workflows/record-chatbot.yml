@@ -1,4 +1,4 @@
-name: Gravar demonstração do chatbot
+name: Gravar demonstrações do projeto
 
 on:
   workflow_dispatch:
@@ -6,13 +6,19 @@ on:
     branches: [deploy/vercel]
     paths:
       - .github/workflows/record-chatbot.yml
-      - scripts/demo/record-chatbot.cjs
+      - scripts/demo/*.cjs
 
 permissions:
   contents: read
 
 jobs:
   gravar:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        scenario: [acessibilidade, audio, chatbot]
+    name: Gravar ${{ matrix.scenario }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -23,16 +29,25 @@ jobs:
       - name: Instalar navegador para gravação
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg espeak-ng
           mkdir -p /tmp/chatbot-recorder
           cd /tmp/chatbot-recorder
           npm init -y
           npm install --save-exact playwright@1.56.1
           npx playwright install --with-deps chromium
+          espeak-ng -v pt-br -s 145 -w /tmp/pergunta-original.wav "Como solicitar a Tarifa Social de Energia?"
+          ffmpeg -y -i /tmp/pergunta-original.wav -ar 48000 -ac 1 /tmp/pergunta.wav
       - name: Gravar interação real no site publicado
         env:
           NODE_PATH: /tmp/chatbot-recorder/node_modules
-        run: node scripts/demo/record-chatbot.cjs
+          DEMO_SCENARIO: ${{ matrix.scenario }}
+        shell: bash
+        run: |
+          if [[ "$DEMO_SCENARIO" == "chatbot" ]]; then
+            node scripts/demo/record-chatbot.cjs
+          else
+            node scripts/demo/record-features.cjs
+          fi
       - name: Converter gravação para MP4
         if: always()
         shell: bash
@@ -43,16 +58,18 @@ jobs:
             echo "Nenhuma gravação foi produzida."
             exit 1
           fi
-          ffmpeg -y -i "${videos[0]}" -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -movflags +faststart recording/chatbot.mp4
-          ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height -of json recording/chatbot.mp4
+          ffmpeg -y -i "${videos[0]}" -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -movflags +faststart recording/${{ matrix.scenario }}.mp4
+          ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height -of json recording/${{ matrix.scenario }}.mp4
       - name: Disponibilizar vídeo e resultado
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gravacao-chatbot
+          name: gravacao-${{ matrix.scenario }}
           path: |
             recording/*.mp4
             recording/*.png
             recording/*.json
+            recording/*.txt
+            recording/*.wav
           if-no-files-found: warn
           retention-days: 14
