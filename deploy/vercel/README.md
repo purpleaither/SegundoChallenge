@@ -1,8 +1,8 @@
 # Serviços nativos na Vercel
 
-O `vercel.json` da raiz declara a API, o Piper, o Whisper e um Ollama privado.
-O projeto de serviços usa a raiz do repositório; o projeto do frontend continua
-com Root Directory `Frontend`, que tem sua própria configuração Next.js.
+O `vercel.json` da raiz declara o frontend, a API, o Piper, o Whisper e um Ollama
+privado. A publicação nativa usa a raiz do repositório. O projeto atual do site
+principal continua com Root Directory `Frontend` até a promoção validada.
 
 O índice bge-m3 completo é restaurado durante a construção da imagem da API a partir
 de um cache de 1.204 trechos oficiais (incluindo legislação). O build verifica o
@@ -24,14 +24,17 @@ na geração. O build do Ollama recusa uma atualização silenciosa desses pesos
 
 ## Configuração
 
-- Projeto de serviços: `segundochallenge-services`, equipe `tcc-3`, raiz do repo.
+- Projeto de prévia: `segundochallenge-services`, equipe `tcc-3`, raiz do repo.
 - Cadastre `GOOGLE_API_KEY` ou `GEMINI_API_KEY` em Preview e Production nesse projeto.
   Não configure chaves no frontend e não utilize `NEXT_PUBLIC_` para elas.
-- Publique uma prévia, valide os serviços e só então promova a produção da API.
-- No projeto `segundochallenge`, Root Directory `Frontend`, configure as três URLs
-  `BACKEND_URL`, `STT_URL`, `TTS_URL` com a URL HTTPS pública da produção dos serviços.
-  O valor é apenas a URL de base, sem `/api/health`.
-- Refaça o deploy do frontend para incorporar os destinos no build.
+- Publique uma prévia e valide a interface e os serviços no mesmo endereço. O build
+  do frontend usa `GUIA_DEPLOYMENT_MODE=services` para deixar `/api/*` sob o roteador
+  da plataforma. Esse modo não precisa de URLs externas e não aponta para localhost.
+- Para a publicação nativa no projeto principal, use a raiz do repositório, a branch
+  que contém o `vercel.json` completo e a credencial de backend no projeto correto.
+  Valide uma prévia desse projeto antes de alterar o endereço de produção.
+- A alternativa de manter o frontend isolado na pasta `Frontend` continua disponível:
+  nesse caso, configure as três URLs HTTPS externas conforme `docs/VERCEL.md`.
 
 ## Validação real
 

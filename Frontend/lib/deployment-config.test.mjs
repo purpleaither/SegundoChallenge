@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deploymentBackends } from './deployment-config.mjs';
+import { deploymentBackends, deploymentRewrites } from './deployment-config.mjs';
 const published = { VERCEL: '1', BACKEND_URL: 'https://api.example.com/', STT_URL: 'https://stt.example.com', TTS_URL: 'https://tts.example.com' };
+test('native Services handles API routing without localhost or external proxies', () => {
+  assert.deepEqual(deploymentRewrites({ VERCEL: '1', GUIA_DEPLOYMENT_MODE: 'services' }), []);
+  assert.deepEqual(deploymentRewrites(published), [
+    { source: '/api/stt/:path*', destination: 'https://stt.example.com/api/stt/:path*' },
+    { source: '/api/tts/:path*', destination: 'https://tts.example.com/api/tts/:path*' },
+    { source: '/api/:path*', destination: 'https://api.example.com/api/:path*' },
+  ]);
+  assert.throws(() => deploymentRewrites({ VERCEL: '1' }), /BACKEND_URL/);
+});
 test('keeps the existing local Docker/dev defaults', () => {
   assert.deepEqual(deploymentBackends({}), { BACKEND_URL: 'http://127.0.0.1:8000', STT_URL: 'http://127.0.0.1:8002', TTS_URL: 'http://127.0.0.1:8001' });
   assert.equal(deploymentBackends({ BACKEND_URL: 'http://backend:8000/' }).BACKEND_URL, 'http://backend:8000');

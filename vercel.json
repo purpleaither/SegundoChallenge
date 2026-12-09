@@ -27,6 +27,11 @@
       "root": "deploy/vercel/ollama",
       "runtime": "container",
       "entrypoint": "Dockerfile"
+    },
+    "frontend": {
+      "root": "Frontend",
+      "framework": "nextjs",
+      "buildCommand": "GUIA_DEPLOYMENT_MODE=services npm run build"
     }
   },
   "rewrites": [
@@ -46,6 +51,12 @@
       "source": "/api/(.*)",
       "destination": {
         "service": "backend"
+      }
+    },
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "frontend"
       }
     }
   ]

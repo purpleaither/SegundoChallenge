@@ -4,6 +4,17 @@ const defaults = {
   TTS_URL: 'http://127.0.0.1:8001',
 };
 
+/** Native Services owns /api routing; the standalone frontend uses HTTPS proxies. */
+export function deploymentRewrites(env = process.env) {
+  if (env.GUIA_DEPLOYMENT_MODE === 'services') return [];
+  const { BACKEND_URL, STT_URL, TTS_URL } = deploymentBackends(env);
+  return [
+    { source: '/api/stt/:path*', destination: `${STT_URL}/api/stt/:path*` },
+    { source: '/api/tts/:path*', destination: `${TTS_URL}/api/tts/:path*` },
+    { source: '/api/:path*', destination: `${BACKEND_URL}/api/:path*` },
+  ];
+}
+
 /** Resolve server-only proxies; a cloud deployment must never target this computer. */
 export function deploymentBackends(env = process.env) {
   const cloud = env.VERCEL === '1';
