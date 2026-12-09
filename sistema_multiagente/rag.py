@@ -30,7 +30,12 @@ if __package__:
 else:
     from schemas import CategoriaEncaminhamentoAjuda
 
-from RAG.dataset import build_program_chunks, read_programs, slug
+from RAG.dataset import (
+    NORMAS_AUXILIARES_OFICIAIS,
+    build_program_chunks,
+    read_programs,
+    slug,
+)
 from RAG.rag import (
     DATASET_VERSION,
     VECTOR_DB_PATH,
@@ -250,6 +255,8 @@ def _buscar_trechos_brutos(
                                 "categoria": row.get("categoria", ""),
                                 "fonte": row.get("fonte_documental") or item.get("title", ""),
                                 "url": row.get("url_fonte") or item.get("url", ""),
+                                "section": item.get("section", ""),
+                                "source_kind": item.get("source_kind", ""),
                             },
                         }
                     )
@@ -258,9 +265,11 @@ def _buscar_trechos_brutos(
                     {
                         "node": node_atual,
                         "engine": MOTOR_PRIMARIO,
+                        "dataset_version": DATASET_VERSION,
                         "fallback_triggered": False,
                         "fallback_reason": None,
                         "query_expanded": primary_query_expanded,
+                        "query_truncated_local": False,
                         "top_k": k,
                         "similarity_threshold": kb_metrics.get("similarity_threshold", limiar_efetivo),
                         "total_ms": round((time.perf_counter() - inicio_total) * 1000.0, 2),
@@ -353,8 +362,17 @@ def _buscar_trechos_brutos(
 
     consulta_expandida = expand_question(pergunta)
     query_expanded = consulta_expandida != pergunta
+    # ONNXMiniLM_L6_V2 trunca em 256 WordPiece tokens (~150 palavras PT-BR).
+    # Em textos longos, antepomos os termos de expansão para que não sejam cortados.
+    query_truncated_local = len(consulta_expandida) > 850 or len(consulta_expandida.split()) > 150
+    consulta_local = consulta_expandida
+    if query_expanded and len(pergunta) > 550 and consulta_expandida.startswith(pergunta):
+        termos_extras = consulta_expandida[len(pergunta) :].strip()
+        if termos_extras:
+            consulta_local = f"{termos_extras} {pergunta}"
+
     inicio_chroma = time.perf_counter()
-    r = col.query(query_texts=[consulta_expandida], n_results=min(total, max(k, 4)))
+    r = col.query(query_texts=[consulta_local], n_results=min(total, max(k, 8)))
     chromadb_query_ms = round((time.perf_counter() - inicio_chroma) * 1000.0, 2)
 
     saida_local = []
@@ -374,9 +392,18 @@ def _buscar_trechos_brutos(
                     "categoria": row.get("categoria", ""),
                     "fonte": row.get("fonte_documental") or meta.get("title", ""),
                     "url": row.get("url_fonte") or meta.get("url", ""),
+                    "section": meta.get("section", ""),
+                    "source_kind": meta.get("source_kind", ""),
                 },
             }
         )
+    saida_local = _aplicar_rerank_hibrido_local(
+        consulta_expandida,
+        saida_local,
+        mapa,
+        k=max(k, 8),
+        permitir_injecao_catalogo=(total >= len(mapa)),
+    )
     acima_limiar = [item for item in saida_local if item["similaridade"] >= LIMIAR_SIMILARIDADE]
     sims = [item["similaridade"] for item in acima_limiar]
     progs_unicos = {item["meta"]["arquivo"] for item in acima_limiar}
@@ -384,9 +411,11 @@ def _buscar_trechos_brutos(
         {
             "node": node_atual,
             "engine": MOTOR_FALLBACK_LOCAL,
+            "dataset_version": DATASET_VERSION,
             "fallback_triggered": True,
             "fallback_reason": fallback_reason,
             "query_expanded": query_expanded,
+            "query_truncated_local": query_truncated_local,
             "top_k": k,
             "similarity_threshold": LIMIAR_SIMILARIDADE,
             "total_ms": round((time.perf_counter() - inicio_total) * 1000.0, 2),
@@ -432,6 +461,8 @@ def _renderizar_ficha_compacta(row: dict[str, str]) -> str:
         linhas.append(f"Regulamentação principal: {row['regulamentacao_principal']}")
     if _valor_informativo(row.get("atualizacao_normativa_recente", "")):
         linhas.append(f"Atualização normativa recente: {row['atualizacao_normativa_recente']}")
+    if _valor_informativo(row.get("criterios_legais_curados", "")):
+        linhas.append(f"Critérios previstos na legislação oficial: {row['criterios_legais_curados']}")
     if _valor_informativo(row.get("observacoes_legislacao", "")):
         linhas.append(f"Observações: {row['observacoes_legislacao']}")
     if _valor_informativo(row.get("observacoes_validacao", "")):
@@ -440,7 +471,7 @@ def _renderizar_ficha_compacta(row: dict[str, str]) -> str:
 
 
 def montar_contexto(programas: list[dict]) -> str:
-    """Renderiza as fichas compactas dos programas recuperados no formato documental estruturado."""
+    """Renderiza as fichas compactas dos programas recuperados, preservando trecho normativo quando recuperado."""
     mapa = _mapa_programas()
     blocos = []
     for i, item in enumerate(programas, 1):
@@ -449,6 +480,12 @@ def montar_contexto(programas: list[dict]) -> str:
         row = mapa.get(pid)
         if row:
             corpo = _renderizar_ficha_compacta(row)
+            trecho_bruto = (item.get("texto") or "").strip()
+            if meta.get("source_kind") == "legislation" and trecho_bruto:
+                trecho_limpo = re.sub(r"\s+", " ", trecho_bruto)
+                if len(trecho_limpo) > 550:
+                    trecho_limpo = trecho_limpo[:547].rstrip() + "..."
+                corpo = f"{corpo}\nTrecho normativo recuperado: {trecho_limpo}"
         else:
             corpo = (
                 f"Programa oficial: {meta['programa']}\n"
@@ -461,6 +498,473 @@ def montar_contexto(programas: list[dict]) -> str:
             f"{corpo}"
         )
     return "\n\n".join(blocos)
+
+
+def _normalizar_sem_acento(texto: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", (texto or "").casefold())
+    return "".join(c for c in decomposed if not unicodedata.combining(c))
+
+
+_SINONIMOS_LEXICOS_PROGRAMA: dict[str, tuple[str, ...]] = {
+    "bolsa-familia": (
+        "bolsa familia",
+        "transferencia de renda",
+        "mae solo",
+        "mae solteira",
+        "pai solo",
+        "faxina",
+        "sem carteira",
+        "conta propria",
+        "baixa renda",
+        "pobreza",
+    ),
+    "beneficio-de-prestacao-continuada-bpc": (
+        "bpc",
+        "loas",
+        "prestacao continuada",
+        "pessoa idosa",
+        "idosa",
+        "idoso",
+        "65 anos",
+        "autismo",
+        "autista",
+        "tea",
+        "pessoa com deficiencia",
+        "deficiencia",
+        "pcd",
+        "laudo",
+    ),
+    "auxilio-gas-dos-brasileiros": (
+        "auxilio gas",
+        "gas do povo",
+        "botijao",
+        "glp",
+        "pagar gas",
+        "gas de cozinha",
+        "luz e gas",
+    ),
+    "pe-de-meia": (
+        "pe de meia",
+        "pe-de-meia",
+        "ensino medio",
+        "escola publica",
+        "incentivo financeiro educacional",
+    ),
+    "tarifa-social-de-energia-eletrica": (
+        "tarifa social",
+        "luz do povo",
+        "conta de luz",
+        "energia eletrica",
+        "pagar luz",
+    ),
+    "tarifa-social-de-agua-e-esgoto": (
+        "tarifa social de agua",
+        "conta de agua",
+        "agua e esgoto",
+        "saneamento",
+    ),
+    "minha-casa-minha-vida": (
+        "minha casa minha vida",
+        "aluguel",
+        "moradia",
+        "habitacao",
+    ),
+    "carteira-da-pessoa-idosa": (
+        "carteira da pessoa idosa",
+        "transporte interestadual",
+        "pessoa idosa",
+    ),
+    "bpc-na-escola": (
+        "bpc na escola",
+        "permanencia escolar",
+        "autismo",
+        "deficiencia",
+    ),
+    "internet-brasil": (
+        "internet brasil",
+        "chip",
+        "escola publica",
+        "educacao basica",
+    ),
+    "farmacia-popular": (
+        "farmacia popular",
+        "medicamento",
+        "remedio",
+    ),
+    "programa-cisternas": (
+        "cisterna",
+        "seca",
+        "zona rural",
+        "falta de agua",
+    ),
+    "facultativo-de-baixa-renda": (
+        "dona de casa",
+        "facultativo",
+        "contribuicao previdenciaria",
+    ),
+    "dignidade-menstrual": (
+        "dignidade menstrual",
+        "absorvente",
+    ),
+    "passe-livre-interestadual": (
+        "passe livre",
+        "onibus interestadual",
+        "transporte interestadual",
+    ),
+}
+
+
+def _pontuacao_lexica_programa(consulta_norm: str, tokens_consulta: set[str], pid: str, row: dict[str, str]) -> float:
+    """Calcula relevância léxica PT-BR normalizada em [0, 1] para compensar fraqueza do MiniLM inglês."""
+    nome_norm = _normalizar_sem_acento(row.get("programa", ""))
+    nome_atual_norm = _normalizar_sem_acento(row.get("nome_atual_encontrado_2026", ""))
+    score = 0.0
+    if nome_norm and len(nome_norm) >= 4 and nome_norm in consulta_norm:
+        score += 0.65
+    elif nome_atual_norm and len(nome_atual_norm) >= 4 and nome_atual_norm in consulta_norm:
+        score += 0.55
+
+    sinonimos = _SINONIMOS_LEXICOS_PROGRAMA.get(pid, ())
+    hits_sin = sum(1 for termo in sinonimos if re.search(rf"\b{re.escape(termo)}\b", consulta_norm))
+    if hits_sin:
+        score += min(0.55, 0.24 * hits_sin)
+
+    texto_ficha = " ".join(
+        (
+            row.get("programa", ""),
+            row.get("nome_atual_encontrado_2026", ""),
+            row.get("tipo_beneficio", ""),
+            row.get("descricao_publico_alvo", ""),
+            row.get("criterios_elegibilidade_resumidos", ""),
+            row.get("criterios_legais_curados", ""),
+        )
+    )
+    tokens_ficha = _tokens_relevantes(texto_ficha)
+    if tokens_consulta and tokens_ficha:
+        overlap = len(tokens_consulta & tokens_ficha) / max(1, min(len(tokens_consulta), 12))
+        score += min(0.35, overlap * 0.45)
+
+    return min(1.0, score)
+
+
+def _aplicar_rerank_hibrido_local(
+    consulta: str,
+    saida_local: list[dict],
+    mapa: dict[str, dict[str, str]],
+    k: int,
+    *,
+    permitir_injecao_catalogo: bool = True,
+) -> list[dict]:
+    """Combina similaridade vetorial do fallback local com sinal léxico PT-BR preservando o score cosseno original."""
+    if not mapa:
+        return saida_local
+    consulta_norm = _normalizar_sem_acento(consulta)
+    tokens_consulta = _tokens_relevantes(consulta)
+
+    melhor_vetorial: dict[str, dict] = {}
+    for item in saida_local:
+        pid = item["meta"]["arquivo"]
+        atual = melhor_vetorial.get(pid)
+        if atual is None or float(item["similaridade"]) > float(atual["similaridade"]):
+            melhor_vetorial[pid] = dict(item)
+
+    candidatos: dict[str, dict] = {}
+    for pid, item in melhor_vetorial.items():
+        row = mapa.get(pid, {})
+        lex = _pontuacao_lexica_programa(consulta_norm, tokens_consulta, pid, row) if row else 0.0
+        sim_vet = float(item["similaridade"])
+        score_hibrido = min(0.99, sim_vet * 0.65 + lex * 0.45) if lex > 0 else sim_vet * 0.85
+        novo = dict(item)
+        # Mantém `similaridade` fiel ao cosseno para observabilidade e usa `score_hibrido` para ordenação.
+        novo["score_hibrido"] = round(score_hibrido, 4)
+        candidatos[pid] = novo
+
+    # Em coleções reais do catálogo completo, injeta programas com correspondência léxica forte
+    # que o modelo inglês ONNXMiniLM_L6_V2 tenha deixado fora do top-k.
+    if permitir_injecao_catalogo:
+        for pid, row in mapa.items():
+            if pid in candidatos:
+                continue
+            lex = _pontuacao_lexica_programa(consulta_norm, tokens_consulta, pid, row)
+            if lex >= 0.42:
+                score_lex = round(min(0.85, 0.25 + lex * 0.60), 4)
+                candidatos[pid] = {
+                    "texto": _renderizar_ficha_compacta(row),
+                    "similaridade": score_lex,
+                    "score_hibrido": score_lex,
+                    "motor": MOTOR_FALLBACK_LOCAL,
+                    "meta": {
+                        "arquivo": pid,
+                        "programa": row.get("programa", ""),
+                        "orgao": row.get("orgao_responsavel", ""),
+                        "esfera": row.get("esfera", "Federal"),
+                        "categoria": row.get("categoria", ""),
+                        "fonte": row.get("fonte_documental", ""),
+                        "url": row.get("url_fonte", ""),
+                        "section": "Público e critérios",
+                        "source_kind": "lexical_hybrid",
+                    },
+                }
+
+    ordenados = sorted(
+        candidatos.values(),
+        key=lambda x: float(x.get("score_hibrido", x["similaridade"])),
+        reverse=True,
+    )
+    return ordenados[: max(k, len(saida_local))]
+
+
+def montar_notas_normativas_auxiliares(
+    mensagem_usuario: str,
+    perfil_extraido: Optional[dict] = None,
+) -> str:
+    """Retorna notas normativas oficiais (CadÚnico e TEA) como âncora RIA02 quando pertinentes ao caso."""
+    texto_combinado = _normalizar_sem_acento(
+        f"{mensagem_usuario} "
+        + " ".join(str(v) for v in ((perfil_extraido or {}).values()) if v)
+    )
+    blocos: list[str] = []
+    if re.search(r"\b(?:cadunico|cadastro\s+unico|cras|atualiz\w*|desatualiz\w*)\b", texto_combinado):
+        nota = NORMAS_AUXILIARES_OFICIAIS["cadunico"]
+        blocos.append(f"- {nota['titulo']} ({nota['normas']}): {nota['resumo']}")
+    if re.search(r"\b(?:autis\w*|tea|espectro\s+autista)\b", texto_combinado):
+        nota = NORMAS_AUXILIARES_OFICIAIS["tea_pcd"]
+        blocos.append(f"- {nota['titulo']} ({nota['normas']}): {nota['resumo']}")
+    if not blocos:
+        return ""
+    return "NOTAS NORMATIVAS OFICIAIS AUXILIARES (RIA02):\n" + "\n".join(blocos)
+
+
+def _converter_valor_reais(bruto: str) -> Optional[float]:
+    limpo = (bruto or "").strip().replace(" ", "")
+    if not limpo:
+        return None
+    if "," in limpo:
+        limpo = limpo.replace(".", "").replace(",", ".")
+    elif limpo.count(".") == 1 and len(limpo.split(".")[1]) == 3:
+        limpo = limpo.replace(".", "")
+    try:
+        valor = float(limpo)
+        return valor if valor >= 0 else None
+    except ValueError:
+        return None
+
+
+def extrair_sinais_factuais_relato(mensagem_usuario: str) -> dict:
+    """Extrai de forma determinística e conservadora sinais factuais explícitos do relato (sem inventar dados)."""
+    norm = _normalizar_sem_acento(mensagem_usuario)
+
+    # 1. Renda familiar mensal declarada
+    renda_mensal: Optional[float] = None
+    m_renda = re.search(
+        r"(?:tirando|ganho|ganha|ganhando|recebo|recebendo|renda(?:\s+familiar|\s+mensal)?(?:\s+de)?|sal[aá]rio(?:\s+de)?|fatur\w+|consigo)"
+        r"[^.\n,;]{0,25}?\br\$\s*(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)",
+        norm,
+    )
+    if not m_renda:
+        m_renda = re.search(
+            r"\br\$\s*(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)\s*(?:por\s+mes|mensais|ao\s+mes|/mes)",
+            norm,
+        )
+    if m_renda:
+        renda_mensal = _converter_valor_reais(m_renda.group(1))
+    elif re.search(r"\b(?:sem\s+nenhuma\s+renda|sem\s+renda\s+nenhuma|renda\s+zero|nenhuma\s+renda\s+em\s+casa)\b", norm) and not re.search(r"\br\$\s*\d", norm):
+        renda_mensal = 0.0
+
+    # 2. Total de moradores na casa
+    total_moradores: Optional[int] = None
+    m_mais = re.search(r"\bmoro\s+com\s+mais\s+(\d+)\s+(?:pessoas?|moradores?|integrantes?)\b", norm)
+    if m_mais:
+        total_moradores = 1 + int(m_mais.group(1))
+    else:
+        m_somos = re.search(r"\b(?:somos|familia\s+de|casa\s+com|mora(?:m|mos)\s+em)\s+(\d+)\s*(?:pessoas?|moradores?|integrantes?)?\b", norm)
+        if m_somos and 1 <= int(m_somos.group(1)) <= 20:
+            total_moradores = int(m_somos.group(1))
+        elif re.search(r"\bmoro\s+sozinh[oa]\b", norm):
+            total_moradores = 1
+
+    renda_per_capita: Optional[float] = None
+    if renda_mensal is not None and total_moradores and total_moradores > 0:
+        renda_per_capita = round(renda_mensal / total_moradores, 2)
+
+    # 3. CadÚnico e desatualização/desalinhamento
+    cadunico_mencionado = bool(re.search(r"\b(?:cadunico|cadastro\s+unico)\b", norm))
+    anos_cadunico: Optional[int] = None
+    m_anos_cad = re.search(
+        r"\b(?:cadunico|cadastro\s+unico)[^.\n]{0,55}?(?:faz|ha)\s+(?:uns\s+|mais\s+de\s+|quase\s+)?(\d+)\s+anos?\b",
+        norm,
+    )
+    if m_anos_cad:
+        anos_cadunico = int(m_anos_cad.group(1))
+    morador_fora_cadunico = bool(
+        cadunico_mencionado
+        and re.search(
+            r"\b(?:nao\s+morava\s+comigo|nao\s+est[aá]\s+no\s+cadastro|sem\s+incluir|nao\s+inclui|nao\s+voltei\s+l[aá]\s+pra\s+atualizar|sem\s+atualizar|desatualizad\w*)\b",
+            norm,
+        )
+    )
+    cadunico_desatualizado = bool(
+        cadunico_mencionado
+        and (
+            (anos_cadunico is not None and anos_cadunico >= 2)
+            or morador_fora_cadunico
+            or re.search(r"\bdesatualizad\w*\b", norm)
+        )
+    )
+
+    # 4. Sinais demográficos e temáticos objetivos
+    tem_idoso_65_mais = bool(
+        re.search(r"\b(?:6[5-9]|[7-9]\d)\s*anos\b|\bidos[oa]s?\b", norm)
+    )
+    tem_autismo_ou_pcd = bool(
+        re.search(r"\b(?:autis\w*|tea|espectro\s+autista|defici[eê]ncia|pcd|cadeirante|laudo\s+m[eé]dico)\b", norm)
+    )
+    tem_ensino_medio_publico = bool(
+        re.search(r"\b(?:ensino\s+medio|escola\s+publica|pe[- ]de[- ]meia)\b", norm)
+    )
+    tem_trabalho_infantil = bool(
+        re.search(
+            r"\b(?:trabalho\s+infantil|crian[cç]a\s+trabalhando|menor\s+trabalhando|adolescente\s+trabalhando|explora[cç][aã]o\s+do\s+trabalho\s+infantil|\bpeti\b)\b",
+            norm,
+        )
+    )
+    tem_ensino_superior = bool(
+        re.search(r"\b(?:faculdade|universidade|ensino\s+superior|gradua[cç][aã]o|vestibular|\bfies\b|\bsisu\b|\bpnaes\b|\benem\b)\b", norm)
+    )
+    tem_zona_rural = bool(
+        re.search(r"\b(?:zona\s+rural|ro[cç]a|agricultor\w*|agricultura\s+familiar|assentad\w*|reforma\s+agr[aá]ria|semi[aá]rido|seca|cisterna|lavoura|s[ií]tio|fazenda)\b", norm)
+    )
+    tem_absorvente = bool(re.search(r"\b(?:absorvente\w*|menstrual|menstrua[cç][aã]o)\b", norm))
+    tem_imovel_uniao = bool(re.search(r"\b(?:im[oó]vel\s+da\s+uni[aã]o|\bspu\b|laud[eê]mio|taxa\s+de\s+ocupa[cç][aã]o)\b", norm))
+    tem_inpi = bool(re.search(r"\b(?:inpi|patente|marca\s+registrada|propriedade\s+industrial)\b", norm))
+    tem_inss_negativo_sem_dona_de_casa = bool(
+        re.search(r"\b(?:nunca\s+pagou|nao\s+pagou|sem\s+contribuir)\s+(?:o\s+)?inss\b", norm)
+    ) and not bool(re.search(r"\b(?:dona\s+de\s+casa|facultativo|pagar\s+(?:o\s+)?inss)\b", norm))
+
+    return {
+        "renda_familiar_mensal": renda_mensal,
+        "total_moradores": total_moradores,
+        "renda_per_capita_estimada": renda_per_capita,
+        "cadunico_mencionado": cadunico_mencionado,
+        "cadunico_desatualizado_ou_incompleto": cadunico_desatualizado,
+        "anos_cadunico": anos_cadunico,
+        "morador_fora_cadunico": morador_fora_cadunico,
+        "tem_idoso_65_mais": tem_idoso_65_mais,
+        "tem_autismo_ou_pcd": tem_autismo_ou_pcd,
+        "tem_duplo_bpc_potencial": bool(tem_idoso_65_mais and tem_autismo_ou_pcd),
+        "tem_ensino_medio_publico": tem_ensino_medio_publico,
+        "tem_trabalho_infantil": tem_trabalho_infantil,
+        "tem_ensino_superior": tem_ensino_superior,
+        "tem_zona_rural": tem_zona_rural,
+        "tem_absorvente": tem_absorvente,
+        "tem_imovel_uniao": tem_imovel_uniao,
+        "tem_inpi": tem_inpi,
+        "tem_inss_negativo_sem_dona_de_casa": tem_inss_negativo_sem_dona_de_casa,
+    }
+
+
+def extrair_facetas_busca(
+    mensagem_usuario: str,
+    perfil_extraido: Optional[dict] = None,
+) -> list[tuple[str, str]]:
+    """Decompõe relatos multifacetados em subconsultas curtas e focadas (evita truncamento e diluição)."""
+    partes_perfil = []
+    for campo in CAMPOS_PERFIL_BUSCA:
+        valor = (perfil_extraido or {}).get(campo)
+        if isinstance(valor, list):
+            partes_perfil.extend(str(v) for v in valor if v)
+        elif valor:
+            partes_perfil.append(str(valor))
+    texto = _normalizar_sem_acento(f"{mensagem_usuario} {' '.join(partes_perfil)}")
+
+    facetas: list[tuple[str, str]] = []
+    if re.search(
+        r"\b(?:bolsa\s+familia|mae\s+solo|mae\s+solteira|pai\s+solo|sem\s+renda|baixa\s+renda|desempreg\w*|faxina|sem\s+carteira|conta\s+propria|informal|bico|apertada|pobreza)\b",
+        texto,
+    ):
+        facetas.append(("renda_familia", "Bolsa Familia transferencia de renda familia pobreza baixa renda CadUnico"))
+    if re.search(r"\b(?:6[5-9]|[7-9]\d)\s*anos\b|\b(?:idos[oa]s?|aposentadoria|bpc|loas)\b", texto):
+        facetas.append(("idoso_bpc", "Beneficio de Prestacao Continuada BPC pessoa idosa 65 anos sem renda"))
+    if re.search(r"\b(?:autis\w*|tea|espectro\s+autista|defici[eê]ncia|pcd|cadeirante|laudo)\b", texto):
+        facetas.append(("pcd_tea_bpc", "Beneficio de Prestacao Continuada BPC pessoa com deficiencia autismo TEA"))
+    if re.search(r"\b(?:ensino\s+medio|escola\s+publica|pe[- ]de[- ]meia)\b", texto):
+        facetas.append(("educacao_medio", "Pe-de-Meia incentivo financeiro estudante ensino medio escola publica"))
+    if re.search(r"\b(?:conta\s+de\s+luz|pagar\s+luz|energia\s+eletrica|tarifa\s+social|luz\s+do\s+povo|\bluz\b)\b", texto):
+        facetas.append(("energia", "Tarifa Social de Energia Eletrica Luz do Povo desconto conta de luz"))
+    if re.search(r"\b(?:botij\w*|gas\s+de\s+cozinha|pagar\s+.*?\bgas\b|luz\s+e\s+gas|auxilio\s+gas|gas\s+do\s+povo|\bglp\b)\b", texto):
+        facetas.append(("gas", "Auxilio Gas dos Brasileiros Gas do Povo compra de GLP botijao"))
+    if re.search(r"\b(?:aluguel|moradia|minha\s+casa|habitac\w*)\b", texto):
+        facetas.append(("moradia", "Minha Casa Minha Vida habitacao subsidio moradia"))
+    if re.search(r"\b(?:zona\s+rural|ro[cç]a|seca|cisterna|agricultor\w*|falta\s+de\s+agua)\b", texto):
+        facetas.append(("rural_agua", "Programa Cisternas agua zona rural agricultura familiar"))
+    if re.search(r"\b(?:remedio\w*|medicamento\w*|farmacia\s+popular)\b", texto):
+        facetas.append(("saude", "Farmacia Popular medicamentos gratuitos"))
+    if re.search(r"\b(?:absorvente\w*|menstrual)\b", texto):
+        facetas.append(("menstrual", "Dignidade Menstrual absorventes gratuitos"))
+    return facetas
+
+
+_PROGRAMAS_RURAIS_EXCLUSIVOS = frozenset(
+    {
+        "programa-cisternas",
+        "credito-fundiario-terra-brasil",
+        "creditos-instalacao-reforma-agraria",
+        "programa-nacional-de-reforma-agraria",
+        "fomento-as-atividades-produtivas-rurais",
+        "projeto-dom-helder-camara",
+        "bolsa-verde",
+        "programa-de-aquisicao-de-alimentos-paa",
+    }
+)
+_PROGRAMAS_ENSINO_SUPERIOR_EXCLUSIVOS = frozenset(
+    {
+        "fies-social",
+        "pnaes-assistencia-estudantil",
+        "sisu-lei-de-cotas",
+        "isencao-da-taxa-do-enem",
+    }
+)
+
+
+def _eh_falso_positivo_evidente(program_id: str, sinais: dict) -> bool:
+    """Guarda conservadora para modo determinístico sem LLM: bloqueia programas claramente incompatíveis."""
+    if program_id == "programa-de-erradicacao-do-trabalho-infantil-peti" and not sinais["tem_trabalho_infantil"]:
+        return True
+    if program_id in _PROGRAMAS_ENSINO_SUPERIOR_EXCLUSIVOS and not sinais["tem_ensino_superior"]:
+        return True
+    if program_id in _PROGRAMAS_RURAIS_EXCLUSIVOS and not sinais["tem_zona_rural"]:
+        return True
+    if program_id == "facultativo-de-baixa-renda" and sinais["tem_inss_negativo_sem_dona_de_casa"]:
+        return True
+    if program_id == "dignidade-menstrual" and not sinais["tem_absorvente"]:
+        return True
+    if program_id == "isencao-de-taxas-sobre-imovel-da-uniao" and not sinais["tem_imovel_uniao"]:
+        return True
+    if program_id == "descontos-nos-servicos-do-inpi" and not sinais["tem_inpi"]:
+        return True
+    return False
+
+
+def filtrar_falsos_positivos_deterministico(
+    documentos: list[str],
+    mensagem_usuario: str,
+) -> tuple[list[str], int]:
+    """Filtra documentos claramente incompatíveis no modo degradado sem análise LLM (fail-safe se zerar)."""
+    if not documentos or not (mensagem_usuario or "").strip():
+        return list(documentos), 0
+    sinais = extrair_sinais_factuais_relato(mensagem_usuario)
+    mantidos: list[str] = []
+    removidos = 0
+    for doc in documentos:
+        ficha = _extrair_ficha_documento(doc)
+        pid = slug(ficha.get("programa", ""))
+        if pid and _eh_falso_positivo_evidente(pid, sinais):
+            removidos += 1
+            continue
+        mantidos.append(doc)
+    if not mantidos:
+        return list(documentos), 0
+    return mantidos, removidos
 
 
 def _formatar_base_legal_oficial(dados: dict[str, str]) -> str:
@@ -769,6 +1273,10 @@ def _prioridade_motor(trecho: dict) -> int:
     return 1 if trecho.get("motor") == MOTOR_PRIMARIO else 0
 
 
+def _score_ordenacao(trecho: dict) -> float:
+    return float(trecho.get("score_hibrido", trecho["similaridade"]))
+
+
 def _mesclar_trechos_por_motor(destino: dict[str, dict], parciais: dict[str, dict]) -> None:
     """Mescla candidatos sem sobrescrever hits do motor primário por scores do fallback local."""
     for arquivo, trecho in parciais.items():
@@ -776,17 +1284,17 @@ def _mesclar_trechos_por_motor(destino: dict[str, dict], parciais: dict[str, dic
         if atual is None:
             destino[arquivo] = trecho
             continue
-        chave_novo = (_prioridade_motor(trecho), float(trecho["similaridade"]))
-        chave_atual = (_prioridade_motor(atual), float(atual["similaridade"]))
+        chave_novo = (_prioridade_motor(trecho), _score_ordenacao(trecho))
+        chave_atual = (_prioridade_motor(atual), _score_ordenacao(atual))
         if chave_novo > chave_atual:
             destino[arquivo] = trecho
 
 
 def _ordenar_programas(trechos) -> list[dict]:
-    """Ordena candidatos priorizando o motor primário e, dentro do mesmo motor, maior similaridade."""
+    """Ordena candidatos priorizando o motor primário e, dentro do mesmo motor, maior relevância."""
     return sorted(
         trechos,
-        key=lambda t: (_prioridade_motor(t), float(t["similaridade"])),
+        key=lambda t: (_prioridade_motor(t), _score_ordenacao(t)),
         reverse=True,
     )
 
@@ -842,7 +1350,55 @@ def recuperar_documentos_com_perfil(
     categoria: Optional[str] = None,
     esfera: Optional[str] = None,
 ) -> dict:
-    """Prioriza a consulta enriquecida (evitando busca redundante e mistura de motores) e deduplica."""
+    """Prioriza consulta enriquecida; em relatos multifacetados (>=2 eixos), decompõe por facetas para alto recall."""
+    facetas = extrair_facetas_busca(mensagem_usuario, perfil_extraido)
+    if len(facetas) >= 2 and not categoria and not esfera:
+        k_efetivo = max(k, min(len(facetas) + 2, 8))
+        melhores: dict[str, dict] = {}
+        garantidos: dict[str, dict] = {}
+        queries_facetas: list[str] = []
+        for nome_faceta, query_faceta in facetas[:6]:
+            queries_facetas.append(f"[{nome_faceta}] {query_faceta}")
+            parciais = _buscar_por_consulta(
+                query_faceta,
+                k_busca=8,
+                limiar_similaridade=limiar_similaridade,
+            )
+            _mesclar_trechos_por_motor(melhores, parciais)
+            ordenados_faceta = _ordenar_programas(parciais.values())
+            if ordenados_faceta:
+                top1 = ordenados_faceta[0]
+                _mesclar_trechos_por_motor(garantidos, {top1["meta"]["arquivo"]: top1})
+
+        # Garante ao menos o melhor programa de cada faceta antes de completar pelos maiores scores globais
+        escolhidos: dict[str, dict] = dict(garantidos)
+        for item in _ordenar_programas(melhores.values()):
+            if len(escolhidos) >= k_efetivo:
+                break
+            escolhidos.setdefault(item["meta"]["arquivo"], item)
+
+        programas = _ordenar_programas(escolhidos.values())[:k_efetivo]
+        contexto = montar_contexto(programas) if programas else ""
+        log_event(
+            "performance",
+            "rag_retrieval",
+            component="sistema_multiagente.rag",
+            node=get_current_node() or "retriever",
+            engine=programas[0].get("motor") if programas else MOTOR_FALLBACK_LOCAL,
+            dataset_version=DATASET_VERSION,
+            facets_count=len(facetas),
+            top_k=k_efetivo,
+            programs_returned_count=len(programas),
+            zero_hit=len(programas) == 0,
+        )
+        return {
+            "query_busca": " | ".join(queries_facetas),
+            "programas": programas,
+            "documentos": _dividir_contexto(contexto),
+            "contexto": contexto,
+            "facets_count": len(facetas),
+        }
+
     query_busca = montar_query_enriquecida(mensagem_usuario, perfil_extraido)
     melhores = _buscar_por_consulta(
         query_busca,
@@ -871,6 +1427,7 @@ def recuperar_documentos_com_perfil(
         "programas": programas,
         "documentos": _dividir_contexto(contexto),
         "contexto": contexto,
+        "facets_count": len(facetas),
     }
 
 
@@ -879,12 +1436,13 @@ def executar_buscas_rewoo(
     perfil_extraido: Optional[dict],
     passos: list[dict],
     k_por_passo: int = 2,
-    k_total: int = 8,
+    k_total: int = 10,
     limiar_similaridade: float = LIMIAR_SIMILARIDADE,
 ) -> dict:
     """Executa todas as subconsultas planejadas pelo ReWOO Planner sem chamar LLM (Worker)."""
     evidencias_rewoo: dict[str, list[str]] = {}
     melhores_globais: dict[str, dict] = {}
+    garantidos_por_passo: dict[str, dict] = {}
     queries_executadas: list[str] = []
 
     for idx, passo in enumerate(passos or [], 1):
@@ -913,6 +1471,8 @@ def executar_buscas_rewoo(
         ctx_passo = montar_contexto(progs_passo) if progs_passo else ""
         evidencias_rewoo[id_ev] = _dividir_contexto(ctx_passo)
 
+        if progs_passo:
+            _mesclar_trechos_por_motor(garantidos_por_passo, {progs_passo[0]["meta"]["arquivo"]: progs_passo[0]})
         for prog in progs_passo:
             _mesclar_trechos_por_motor(melhores_globais, {prog["meta"]["arquivo"]: prog})
 
@@ -926,7 +1486,12 @@ def executar_buscas_rewoo(
                 melhores_globais[arq] = prog
 
     limite_final = max(k_total, len(passos or []))
-    programas_consolidados = _ordenar_programas(melhores_globais.values())[:limite_final]
+    consolidados: dict[str, dict] = dict(garantidos_por_passo)
+    for prog in _ordenar_programas(melhores_globais.values()):
+        if len(consolidados) >= limite_final:
+            break
+        consolidados.setdefault(prog["meta"]["arquivo"], prog)
+    programas_consolidados = _ordenar_programas(consolidados.values())[:limite_final]
     contexto = montar_contexto(programas_consolidados) if programas_consolidados else ""
 
     return {
@@ -1072,6 +1637,8 @@ def _extrair_ficha_documento(documento: str) -> dict[str, str]:
         "tipo_beneficio": row.get("tipo_beneficio") or _extrair_linha_prefixo(linhas, "Tipo de benefício: "),
         "publico_alvo": row.get("descricao_publico_alvo") or _extrair_linha_prefixo(linhas, "Público-alvo: "),
         "criterios": row.get("criterios_elegibilidade_resumidos") or _extrair_linha_prefixo(linhas, "Critérios: "),
+        "criterios_legais_curados": row.get("criterios_legais_curados")
+        or _extrair_linha_prefixo(linhas, "Critérios previstos na legislação oficial: "),
         "status_criterio": row.get("status_criterio")
         or _extrair_linha_prefixo(linhas, "Status dos critérios no documento: "),
         "legislacao_base": row.get("legislacao_base") or _extrair_linha_prefixo(linhas, "Legislação base: "),
@@ -1093,14 +1660,57 @@ def _valor_informativo(valor: str) -> bool:
     }
 
 
+def _limpar_jargao_legal_para_cidadao(texto: str) -> str:
+    """Remove referências numéricas de leis/decretos/artigos para linguagem simples no modo determinístico."""
+    if not texto:
+        return ""
+    limpo = re.sub(
+        r"^(?:(?:Lei|Decreto(?:-Lei)?|Portaria|Resolu[çc][ãa]o|LOAS)[^:]{0,120}:\s*)+",
+        "",
+        texto.strip(),
+        flags=re.IGNORECASE,
+    )
+    limpo = re.sub(
+        r"\s*\((?:[^)]*(?:Lei|Decreto|Portaria|LOAS|art\.|arts\.|§)[^)]*)\)",
+        "",
+        limpo,
+        flags=re.IGNORECASE,
+    )
+    limpo = re.sub(r"\s{2,}", " ", limpo).strip(" ;.")
+    return limpo
+
+
+def _formatar_valor_brl(valor: float) -> str:
+    if abs(valor - round(valor)) < 0.005:
+        return f"R$ {int(round(valor)):,}".replace(",", ".")
+    return f"R$ {valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _montar_proximos_passos_deterministico(sinais: dict | None) -> str:
+    if sinais and sinais.get("cadunico_desatualizado_ou_incompleto"):
+        return (
+            "**Próximos passos práticos**\n"
+            "1. Atualize primeiro o seu Cadastro Único (CadÚnico) no CRAS para incluir todos os moradores atuais "
+            "da casa e renovar seus dados (o cadastro precisa estar atualizado a cada 2 anos ou sempre que muda "
+            "a composição familiar).\n"
+            "2. Com o CadÚnico em dia, confirme com a equipe do CRAS cada programa acima e como dar entrada "
+            "(como o pedido do BPC pelo INSS).\n"
+            "3. Leve documento com foto e CPF de todas as pessoas da casa, comprovante de residência, conta de luz "
+            "e, se tiver, laudos médicos e comprovantes de escola e renda."
+        )
+    return _PROXIMOS_PASSOS_PADRAO
+
+
 def compor_resposta_deterministica_rag(
     documentos: list[str] | None,
     analise_elegibilidade: Optional[dict] = None,
     aviso_institucional: str = "",
-    max_programas: int = 4,
+    max_programas: int = 6,
+    mensagem_usuario: str = "",
 ) -> str:
     """Monta orientação determinística 100% ancorada na base oficial (RIA02), sem alucinar elegibilidade."""
     docs = list(documentos or [])
+    sinais = extrair_sinais_factuais_relato(mensagem_usuario) if (mensagem_usuario or "").strip() else None
     programas_avaliados = [
         item
         for item in ((analise_elegibilidade or {}).get("programas_avaliados") or [])
@@ -1127,6 +1737,9 @@ def compor_resposta_deterministica_rag(
 
             cabecalho = f"- **{nome}** ({orgao})" if orgao else f"- **{nome}**"
             partes_item = [f"*{rotulo_status}*"]
+            integrantes = [_limpar_ponto_final(str(m)) for m in (item.get("integrantes_aplicaveis") or []) if str(m).strip()]
+            if integrantes:
+                partes_item.append(f"Para: {', '.join(integrantes)}")
             atendidos = [_limpar_ponto_final(str(c)) for c in (item.get("criterios_atendidos") or []) if str(c).strip()]
             if atendidos:
                 partes_item.append(f"Pelo que você contou: {'; '.join(atendidos)}")
@@ -1141,15 +1754,49 @@ def compor_resposta_deterministica_rag(
 
         blocos.append("\n".join(itens_lista))
     elif docs:
-        blocos.append(
-            "Obrigado por contar um pouco da sua situação. Separei alguns programas do governo federal "
-            "que podem ajudar no seu caso:"
-        )
+        docs_filtrados, removidos = filtrar_falsos_positivos_deterministico(docs, mensagem_usuario)
+        if removidos > 0:
+            log_event(
+                "performance",
+                "rag_retrieval",
+                component="sistema_multiagente.rag",
+                node=get_current_node() or "fallback_rag",
+                filtered_false_positives_count=removidos,
+                dataset_version=DATASET_VERSION,
+            )
+
+        if sinais is not None:
+            blocos.append(
+                "Obrigado por contar um pouco da sua situação. No momento nossa análise completa está "
+                "temporariamente indisponível, então fiz uma busca direta nos programas oficiais. "
+                "Separei alguns programas do governo federal que podem ajudar no seu caso:"
+            )
+            notas_factuais: list[str] = []
+            if sinais["renda_per_capita_estimada"] is not None and sinais["total_moradores"]:
+                renda_pc_txt = _formatar_valor_brl(sinais["renda_per_capita_estimada"])
+                notas_factuais.append(
+                    f"Pelo que você contou, a renda estimada fica em cerca de **{renda_pc_txt} por pessoa** "
+                    f"(cálculo aproximado para {sinais['total_moradores']} moradores, a confirmar no CRAS)."
+                )
+            if sinais["cadunico_desatualizado_ou_incompleto"]:
+                notas_factuais.append(
+                    "Como o seu **CadÚnico** está sem atualização há mais de 2 anos ou sem todos os moradores "
+                    "atuais da casa, atualizar esse cadastro no CRAS é o primeiro passo mais importante."
+                )
+            if notas_factuais:
+                blocos.append(" ".join(notas_factuais))
+        else:
+            blocos.append(
+                "Obrigado por contar um pouco da sua situação. Separei alguns programas do governo federal "
+                "que podem ajudar no seu caso:"
+            )
+
         itens_lista = []
         ha_criterio_parcial_ou_nao_especificado = False
 
-        for doc in docs[:max_programas]:
+        for doc in docs_filtrados[:max_programas]:
             ficha = _extrair_ficha_documento(doc)
+            pid = slug(ficha["programa"])
             titulo = f"**{ficha['programa']}**"
             metadados_titulo: list[str] = []
             if (
@@ -1166,9 +1813,22 @@ def compor_resposta_deterministica_rag(
             if metadados_titulo:
                 titulo = f"{titulo} ({' — '.join(metadados_titulo)})"
 
-            resumo_criterios, criterios_nao_especificados = _combinar_publico_e_criterios(
-                ficha["publico_alvo"], ficha["criterios"]
+            criterios_base = ficha["criterios"]
+            criterios_curados_limpos = _limpar_jargao_legal_para_cidadao(ficha.get("criterios_legais_curados", ""))
+            status_crit_cf = (ficha["status_criterio"] or "").casefold()
+            usar_curado = bool(criterios_curados_limpos) and (
+                _eh_criterio_nao_especificado(criterios_base)
+                or len(criterios_base.strip()) < 45
+                or ("parcial" in status_crit_cf and len(criterios_curados_limpos) > len(criterios_base.strip()) + 30)
             )
+            if usar_curado:
+                resumo_criterios, criterios_nao_especificados = _combinar_publico_e_criterios(
+                    ficha["publico_alvo"], criterios_curados_limpos
+                )
+            else:
+                resumo_criterios, criterios_nao_especificados = _combinar_publico_e_criterios(
+                    ficha["publico_alvo"], criterios_base
+                )
             status_crit = ficha["status_criterio"]
             if criterios_nao_especificados or (
                 status_crit and any(t in status_crit.casefold() for t in ("parcial", "não especificado", "nao especificado"))
@@ -1183,6 +1843,12 @@ def compor_resposta_deterministica_rag(
                 partes_corpo.append(f"*{tipo}*")
             elif resumo_criterios:
                 partes_corpo.append(resumo_criterios)
+
+            if pid == "beneficio-de-prestacao-continuada-bpc" and sinais and sinais["tem_duplo_bpc_potencial"]:
+                partes_corpo.append(
+                    "No seu caso, vale avaliar o BPC tanto para a pessoa idosa (65+) quanto para a pessoa com "
+                    "autismo/TEA — mais de um integrante da mesma família pode receber, conforme avaliação do INSS"
+                )
 
             if partes_corpo:
                 itens_lista.append(f"- {titulo} — {'. '.join(partes_corpo)}.")
@@ -1203,7 +1869,7 @@ def compor_resposta_deterministica_rag(
             "olhar o seu caso com mais cuidado."
         )
 
-    blocos.append(_PROXIMOS_PASSOS_PADRAO)
+    blocos.append(_montar_proximos_passos_deterministico(sinais))
     if aviso_institucional:
         blocos.append(aviso_institucional)
     return "\n\n".join(blocos).strip()

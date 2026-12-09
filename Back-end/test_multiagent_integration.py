@@ -122,6 +122,7 @@ class HttpPipelineTests(unittest.TestCase):
         self.assertEqual(body['support_message'], 'Procure apoio presencial.')
         self.assertEqual(body['sources'][0]['id'], self.benefit.id)
         self.assertEqual(body['benefits'], [])
+        self.assertIn('modo simplificado', body['notice'])
 
     def test_padrao_route_skips_extrator_perfil_when_guardrail_returns_profile(self):
         calls = []
@@ -206,6 +207,15 @@ class HttpPipelineTests(unittest.TestCase):
                 mock_warmup_on.assert_called_once()
         finally:
             reset_logging()
+
+    def test_accepts_long_story_up_to_2000_chars_and_rejects_above(self):
+        long_story = 'Sou mãe solo com família grande. ' * 45  # ~1485 chars
+        with patch.object(main, 'execute_pipeline', return_value=self.state()):
+            ok_resp = self.client.post('/api/orientar', json={'question': long_story})
+        self.assertEqual(ok_resp.status_code, 200)
+        too_long = 'a' * 2001
+        err_resp = self.client.post('/api/orientar', json={'question': too_long})
+        self.assertEqual(err_resp.status_code, 422)
 
 
 if __name__=='__main__': unittest.main()

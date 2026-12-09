@@ -1373,5 +1373,129 @@ class OtimizacaoLlmSchemaPromptTests(unittest.TestCase):
         self.assertNotIn("semiárido", prompts_enviados[0])
 
 
+class CasoMariaRegressaoTests(unittest.TestCase):
+    RELATO_MARIA = (
+        "Oi, tudo bem? Preciso de ajuda pra saber quais benefícios do governo eu consigo pedir, "
+        "porque a situação aqui em casa tá bem apertada.\n"
+        "Meu nome é Maria, tenho 38 anos e moro com mais 3 pessoas: minha mãe, Dona Raimunda, de 67 anos, "
+        "e meus dois filhos, o Lucas de 16 anos e a Sofia de 4 anos. Eu sou mãe solo e trabalho fazendo faxina "
+        "por conta própria, sem carteira assinada, tirando uns R$ 700 por mês quando consigo serviço.\n"
+        "Minha mãe nunca pagou INSS e não tem aposentadoria nem nenhuma renda. O Lucas tá no 2º ano do ensino "
+        "médio em escola pública, e a Sofia acabou de receber o laudo médico de autismo (TEA) e precisa de "
+        "acompanhamento. A gente mora de aluguel numa casa simples e a conta de luz vem no meu nome, mas tá "
+        "difícil pagar luz e gás todo mês.\n"
+        "Eu fiz o CadÚnico no CRAS faz uns 3 anos, mas na época minha mãe ainda não morava comigo e eu não "
+        "voltei lá pra atualizar. O que eu tenho direito de receber hoje e o que preciso fazer primeiro?"
+    )
+
+    def test_caso_maria_busca_multifaceta_e_degradado_recupera_cinco_programas_sem_peti(self) -> None:
+        import chromadb
+        from RAG.dataset import build_program_chunks, read_programs
+
+        client = chromadb.EphemeralClient()
+        col = client.get_or_create_collection(name="caso_maria_regressao", metadata={"hnsw:space": "cosine"})
+        chunks = build_program_chunks(read_programs())
+        col.upsert(
+            ids=[c.id for c in chunks],
+            documents=[c.text for c in chunks],
+            metadatas=[c.metadata for c in chunks],
+        )
+
+        with (
+            patch.object(rag, "VECTOR_DB_PATH", Path("/tmp/inexistente_teste_maria")),
+            patch.object(rag, "_abrir_colecao_local", return_value=col),
+            patch.object(agents, "invocar_estruturado", side_effect=RuntimeError("503 UNAVAILABLE")),
+        ):
+            estado = graph.executar_fluxo(self.RELATO_MARIA)
+
+        self.assertEqual(estado["status_api"], STATUS_DEGRADADO)
+        self.assertTrue(estado["modo_degradado"])
+        resposta = estado["resposta_final"]
+
+        # 5 programas centrais presentes no modo degradado
+        for esperado in (
+            "Bolsa Família",
+            "Auxílio Gás dos Brasileiros",
+            "Pé-de-Meia",
+            "Tarifa Social de Energia Elétrica",
+            "Benefício de Prestação Continuada (BPC)",
+        ):
+            self.assertIn(esperado, resposta)
+
+        # Zero falsos positivos (PETI e FIES Social bloqueados)
+        self.assertNotIn("Trabalho Infantil", resposta)
+        self.assertNotIn("PETI", resposta)
+        self.assertNotIn("FIES Social", resposta)
+
+        # Personalização factual: per capita R$ 175, BPC duplo (65+ e TEA) e CadÚnico no passo 1
+        self.assertIn("R$ 175 por pessoa", resposta)
+        self.assertIn("4 moradores", resposta)
+        self.assertIn("autismo/TEA", resposta)
+        self.assertIn("1. Atualize primeiro o seu Cadastro Único (CadÚnico) no CRAS", resposta)
+        self.assertIn("temporariamente indisponível", resposta)
+        self.assertNotIn("modo informativo simplificado", resposta)
+        self.assertNotIn("Lei nº", resposta)
+        self.assertIn(agents.AVISO_INSTITUCIONAL, resposta)
+
+    def test_caso_maria_fluxo_normal_enriquece_perfil_notas_e_preserva_trecho_legal(self) -> None:
+        sinais = rag.extrair_sinais_factuais_relato(self.RELATO_MARIA)
+        self.assertEqual(sinais["total_moradores"], 4)
+        self.assertEqual(sinais["renda_familiar_mensal"], 700.0)
+        self.assertEqual(sinais["renda_per_capita_estimada"], 175.0)
+        self.assertTrue(sinais["cadunico_desatualizado_ou_incompleto"])
+        self.assertTrue(sinais["tem_duplo_bpc_potencial"])
+        self.assertFalse(sinais["tem_trabalho_infantil"])
+
+        perfil_parcial = PerfilSocioeconomico(resumo_situacao="Mãe solo informal com 3 dependentes.").model_dump()
+        enriquecido = agents._enriquecer_perfil_factual(perfil_parcial, self.RELATO_MARIA)
+        self.assertEqual(enriquecido["total_moradores"], 4)
+        self.assertEqual(enriquecido["renda_per_capita_estimada"], 175.0)
+        self.assertEqual(enriquecido["situacao_cadunico"], "desatualizado_ou_incompleto")
+
+        notas = rag.montar_notas_normativas_auxiliares(self.RELATO_MARIA, enriquecido)
+        self.assertIn("Decreto nº 11.016/2022", notas)
+        self.assertIn("Lei nº 12.764/2012", notas)
+        self.assertIn("24 meses", notas)
+
+        ctx = rag.montar_contexto(
+            [
+                {
+                    "texto": "Benefício de Prestação Continuada (BPC) (Lei nº 8.742/1993) — Art. 20, § 15. O BPC será devido a mais de um membro da mesma família.",
+                    "similaridade": 0.81,
+                    "motor": rag.MOTOR_PRIMARIO,
+                    "meta": {
+                        "arquivo": "beneficio-de-prestacao-continuada-bpc",
+                        "programa": "Benefício de Prestação Continuada (BPC)",
+                        "orgao": "MDS",
+                        "esfera": "Federal",
+                        "categoria": "Transferência de renda",
+                        "fonte": "Lei nº 8.742/1993",
+                        "url": "https://www2.camara.leg.br/",
+                        "source_kind": "legislation",
+                    },
+                }
+            ]
+        )
+        self.assertIn("Critérios previstos na legislação oficial:", ctx)
+        self.assertIn("Trecho normativo recuperado:", ctx)
+        self.assertIn("mais de um membro da mesma família", ctx)
+
+        item_bpc = AvaliacaoPrograma(
+            nome_programa="Benefício de Prestação Continuada (BPC)",
+            status_elegibilidade="potencialmente_elegivel",
+            integrantes_aplicaveis=["Dona Raimunda (mãe, 67 anos)", "Sofia (filha, 4 anos, TEA)"],
+        )
+        self.assertEqual(len(item_bpc.integrantes_aplicaveis), 2)
+
+    def test_ollama_timeout_padrao_evita_estouro_prematuro_de_tier_gemini(self) -> None:
+        provedor = llm_providers.ProvedorOllama()
+        with patch.dict(os.environ, {"OLLAMA_LLM_TIMEOUT": ""}, clear=False):
+            _, _, _, timeout_rapido = provedor._config("rapido", 20)
+            _, _, _, timeout_equil = provedor._config("equilibrado", 25)
+        self.assertGreaterEqual(timeout_rapido.read, 45.0)
+        self.assertGreaterEqual(timeout_equil.read, 45.0)
+        self.assertLessEqual(timeout_rapido.connect, 5.0)
+
+
 if __name__ == "__main__":
     unittest.main()

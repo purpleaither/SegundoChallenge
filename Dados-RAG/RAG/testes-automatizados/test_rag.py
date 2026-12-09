@@ -66,6 +66,24 @@ class RetrievalTests(unittest.TestCase):
         self.assertIn("Bolsa Familia", expanded)
         self.assertIn("transferencia de renda", expanded)
 
+    def test_query_expansion_covers_mae_solo_tea_faxina_and_guards_inss_and_education(self) -> None:
+        relato = (
+            "Sou mãe solo, faço faxina sem carteira, minha mãe de 67 anos nunca pagou INSS "
+            "e minha filha recebeu laudo de autismo (TEA)."
+        )
+        expanded = rag.expand_question(relato)
+        self.assertIn("Bolsa Familia", expanded)
+        self.assertIn("BPC", expanded)
+        self.assertIn("pessoa com deficiencia", expanded)
+        self.assertIn("pessoa idosa 65 anos", expanded)
+        self.assertNotIn("facultativo baixa renda", expanded)
+
+        subconsulta_educacao = rag.expand_question(
+            "Pé-de-Meia estudante ensino médio escola pública baixa renda"
+        )
+        self.assertIn("Pe-de-Meia", subconsulta_educacao)
+        self.assertNotIn("Bolsa Família", subconsulta_educacao)
+
     def test_search_deduplicates_chunks_by_program(self) -> None:
         knowledge_base = KnowledgeBase(client=self.client)
         chunks = [
