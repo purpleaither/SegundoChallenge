@@ -73,10 +73,38 @@ class EstadoSistema(TypedDict):
 
 
 # Agente 2 — Extrator de Perfil (RIA01)
+SituacaoCadUnico = Literal[
+    "nao_inscrito",
+    "inscrito_atualizado",
+    "desatualizado_ou_incompleto",
+    "nao_informado",
+]
+
+
 class PerfilSocioeconomico(BaseModel):
     resumo_situacao: str = Field(description="Resumo objetivo, em uma ou duas frases, da situação relatada.")
     faixa_renda_familiar_ou_per_capita: Optional[str] = Field(
-        default=None, description="Renda declarada (ex.: 'sem renda', 'meio salário mínimo'). None se não informada."
+        default=None, description="Renda declarada (ex.: 'sem renda', 'R$ 700/mês para 4 pessoas'). None se não informada."
+    )
+    total_moradores: Optional[int] = Field(
+        default=None,
+        description="Número total de pessoas que moram na casa (incluindo o relator), apenas se informado ou diretamente somável no relato. None se não informado.",
+    )
+    renda_familiar_mensal_declarada: Optional[float] = Field(
+        default=None,
+        description="Renda familiar mensal total declarada em reais (ex.: 700.0; 0.0 se sem renda). None se não informada.",
+    )
+    renda_per_capita_estimada: Optional[float] = Field(
+        default=None,
+        description="Estimativa aritmética da renda mensal por pessoa (renda_familiar_mensal_declarada / total_moradores). None se faltar algum dos dois dados.",
+    )
+    situacao_cadunico: Optional[SituacaoCadUnico] = Field(
+        default=None,
+        description="Situação declarada do CadÚnico: 'nao_inscrito', 'inscrito_atualizado', 'desatualizado_ou_incompleto' ou 'nao_informado'.",
+    )
+    detalhe_cadunico: Optional[str] = Field(
+        default=None,
+        description="Detalhe factual relatado sobre o CadÚnico (ex.: 'feito há ~3 anos sem incluir a mãe'). None se não mencionado.",
     )
     situacao_trabalho: Optional[str] = Field(
         default=None,
@@ -84,13 +112,14 @@ class PerfilSocioeconomico(BaseModel):
     )
     composicao_familiar: List[str] = Field(
         default_factory=list,
-        description="Ex.: '3 filhos/crianças', 'gestante', 'idoso na família'. Lista vazia se não informada.",
+        description="Ex.: '3 filhos/crianças', 'gestante', 'idoso 67 anos na família', 'criança 4 anos com TEA'. Lista vazia se não informada.",
     )
     condicoes_especificas: List[str] = Field(
         default_factory=list,
         description=(
-            "Ex.: pessoa com deficiência, idoso 65+, estudante, inscrito no CadÚnico, falta de água/seca, "
-            "zona rural, necessidade de medicamentos, conta de luz/gás alta, moradia/aluguel."
+            "Ex.: pessoa com deficiência, autismo/TEA, idoso 65+, estudante ensino médio público, "
+            "CadÚnico desatualizado, falta de água/seca, zona rural, necessidade de medicamentos, "
+            "conta de luz/gás alta, moradia/aluguel."
         ),
     )
     palavras_chave_busca: List[str] = Field(
@@ -140,6 +169,10 @@ class AvaliacaoPrograma(BaseModel):
         description="Opcional: deixe vazio para preenchimento determinístico da base oficial.",
     )
     status_elegibilidade: StatusElegibilidade
+    integrantes_aplicaveis: List[str] = Field(
+        default_factory=list,
+        description="Integrantes da família aos quais o programa pode se aplicar (ex.: ['mãe idosa (67 anos)', 'filha (4 anos, TEA)']). Vazio se geral ou inelegivel.",
+    )
     criterios_atendidos: List[str] = Field(
         default_factory=list,
         description="Requisitos do documento já atendidos pelo perfil (vazio se inelegivel).",
@@ -180,7 +213,7 @@ class PassoPlanoReWOO(BaseModel):
 class PlanoReWOO(BaseModel):
     perfil: PerfilSocioeconomico
     passos: List[PassoPlanoReWOO] = Field(
-        description="Lista de 2 a 4 passos independentes (#E1, #E2...) cobrindo todas as frentes do relato."
+        description="Lista de 2 a 6 passos independentes (#E1, #E2...) cobrindo todas as frentes do relato sem agrupar necessidades distintas."
     )
 
 

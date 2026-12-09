@@ -188,6 +188,10 @@ ALLOWED_FIELDS_BY_CHANNEL: dict[str, frozenset[str]] = {
             "similarity_avg",
             "similarity_max",
             "zero_hit",
+            "facets_count",
+            "query_truncated_local",
+            "filtered_false_positives_count",
+            "dataset_version",
         }
     ),
     "audit": frozenset(
