@@ -1,7 +1,10 @@
 """Integração do sistema multiagente com a base oficial em Dados-RAG (KnowledgeBase / ChromaDB local)."""
 
+import atexit
+import os
 import re
 import sys
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -27,7 +30,7 @@ if __package__:
 else:
     from schemas import CategoriaEncaminhamentoAjuda
 
-from RAG.dataset import build_program_chunks, read_programs, render_program_document, slug
+from RAG.dataset import build_program_chunks, read_programs, slug
 from RAG.rag import (
     DATASET_VERSION,
     VECTOR_DB_PATH,
@@ -38,7 +41,12 @@ from RAG.rag import (
 
 TOP_K = 4
 LIMIAR_SIMILARIDADE = 0.25
-PASTA_CHROMA_LOCAL = PASTA_RAIZ / "rag" / "chroma_db"
+LIMIAR_SIMILARIDADE_PRIMARIO_PADRAO = 0.45
+MOTOR_PRIMARIO = "ollama_bge_m3"
+MOTOR_FALLBACK_LOCAL = "chromadb_local_fallback"
+PASTA_CHROMA_LOCAL = Path(
+    os.getenv("CHROMA_LOCAL_PATH") or (PASTA_RAIZ / "rag" / "chroma_db")
+)
 COLECAO_LOCAL = f"multiagente_{slug(DATASET_VERSION)}"
 
 CAMPOS_PERFIL_BUSCA = (
@@ -51,7 +59,80 @@ CAMPOS_PERFIL_BUSCA = (
 )
 
 _PROGRAMAS_POR_ID: dict[str, dict[str, str]] | None = None
+_KB_LOCK = threading.Lock()
+_KB_PRIMARIO: KnowledgeBase | None = None
+_KB_PRIMARIO_PATH: Path | None = None
+_KB_PRIMARIO_CLS: object | None = None
+_LOCAL_LOCK = threading.Lock()
 _COLECAO_FALLBACK = None
+_COLECAO_FALLBACK_PATH: Path | None = None
+
+
+def _obter_limiar_primario() -> float:
+    """Resolve o limiar de similaridade do motor primário bge-m3 no multiagente."""
+    bruto = os.getenv("MULTIAGENT_RAG_MIN_SIMILARITY", "").strip()
+    if bruto:
+        try:
+            valor = float(bruto)
+            if 0.0 <= valor <= 1.0:
+                return valor
+        except ValueError:
+            pass
+    return LIMIAR_SIMILARIDADE_PRIMARIO_PADRAO
+
+
+def _obter_knowledge_base() -> KnowledgeBase | None:
+    """Reutiliza a instância do KnowledgeBase (PersistentClient) evitando reopen por consulta."""
+    global _KB_PRIMARIO, _KB_PRIMARIO_PATH, _KB_PRIMARIO_CLS
+    if not VECTOR_DB_PATH.exists():
+        return None
+    path_atual = Path(VECTOR_DB_PATH).resolve()
+    with _KB_LOCK:
+        if (
+            _KB_PRIMARIO is not None
+            and _KB_PRIMARIO_PATH == path_atual
+            and _KB_PRIMARIO_CLS is KnowledgeBase
+        ):
+            return _KB_PRIMARIO
+        if _KB_PRIMARIO is not None:
+            try:
+                _KB_PRIMARIO.close()
+            except Exception:
+                pass
+            _KB_PRIMARIO = None
+            _KB_PRIMARIO_PATH = None
+            _KB_PRIMARIO_CLS = None
+        kb = KnowledgeBase(path=VECTOR_DB_PATH)
+        _KB_PRIMARIO = kb
+        _KB_PRIMARIO_PATH = path_atual
+        _KB_PRIMARIO_CLS = KnowledgeBase
+        return _KB_PRIMARIO
+
+
+def fechar_knowledge_base() -> None:
+    """Fecha com segurança o cliente primário cacheado (shutdown e testes)."""
+    global _KB_PRIMARIO, _KB_PRIMARIO_PATH, _KB_PRIMARIO_CLS
+    with _KB_LOCK:
+        if _KB_PRIMARIO is not None:
+            try:
+                _KB_PRIMARIO.close()
+            except Exception:
+                pass
+        _KB_PRIMARIO = None
+        _KB_PRIMARIO_PATH = None
+        _KB_PRIMARIO_CLS = None
+
+
+def resetar_cache_rag() -> None:
+    """Limpa caches de clientes RAG primário e fallback local (útil em testes unitários)."""
+    global _COLECAO_FALLBACK, _COLECAO_FALLBACK_PATH
+    fechar_knowledge_base()
+    with _LOCAL_LOCK:
+        _COLECAO_FALLBACK = None
+        _COLECAO_FALLBACK_PATH = None
+
+
+atexit.register(fechar_knowledge_base)
 
 
 def _mapa_programas() -> dict[str, dict[str, str]]:
@@ -62,27 +143,47 @@ def _mapa_programas() -> dict[str, dict[str, str]]:
     return _PROGRAMAS_POR_ID
 
 
-def _abrir_colecao_local():
+def _abrir_colecao_local(forcar_reindexacao: bool = False):
     """Abre (e indexa automaticamente na 1ª execução) o ChromaDB local sem depender de Ollama externo."""
-    global _COLECAO_FALLBACK
-    if _COLECAO_FALLBACK is not None:
+    global _COLECAO_FALLBACK, _COLECAO_FALLBACK_PATH
+    path_atual = Path(PASTA_CHROMA_LOCAL).resolve()
+    with _LOCAL_LOCK:
+        if (
+            not forcar_reindexacao
+            and _COLECAO_FALLBACK is not None
+            and _COLECAO_FALLBACK_PATH == path_atual
+        ):
+            return _COLECAO_FALLBACK
+
+        PASTA_CHROMA_LOCAL.mkdir(parents=True, exist_ok=True)
+        cliente = chromadb.PersistentClient(path=str(PASTA_CHROMA_LOCAL))
+        col = cliente.get_or_create_collection(
+            name=COLECAO_LOCAL,
+            metadata={"hnsw:space": "cosine"},
+        )
+        if forcar_reindexacao:
+            existentes = col.get(include=[])["ids"]
+            if existentes:
+                col.delete(ids=existentes)
+        if col.count() == 0:
+            chunks = build_program_chunks(list(_mapa_programas().values()))
+            col.upsert(
+                ids=[c.id for c in chunks],
+                documents=[c.text for c in chunks],
+                metadatas=[c.metadata for c in chunks],
+            )
+        _COLECAO_FALLBACK = col
+        _COLECAO_FALLBACK_PATH = path_atual
         return _COLECAO_FALLBACK
 
-    PASTA_CHROMA_LOCAL.mkdir(parents=True, exist_ok=True)
-    cliente = chromadb.PersistentClient(path=str(PASTA_CHROMA_LOCAL))
-    col = cliente.get_or_create_collection(
-        name=COLECAO_LOCAL,
-        metadata={"hnsw:space": "cosine"},
-    )
-    if col.count() == 0:
-        chunks = build_program_chunks(list(_mapa_programas().values()))
-        col.upsert(
-            ids=[c.id for c in chunks],
-            documents=[c.text for c in chunks],
-            metadatas=[c.metadata for c in chunks],
-        )
-    _COLECAO_FALLBACK = col
-    return _COLECAO_FALLBACK
+
+def aquecer_colecao_local(forcar_reindexacao: bool = False) -> int:
+    """Pré-aquece o índice ChromaDB local e garante download/extração do modelo ONNX fora do caminho HTTP."""
+    col = _abrir_colecao_local(forcar_reindexacao=forcar_reindexacao)
+    total = col.count()
+    if total > 0:
+        col.query(query_texts=["beneficio social"], n_results=1)
+    return total
 
 
 def _emitir_metrica_rag(metrica: dict) -> None:
@@ -97,19 +198,40 @@ def _emitir_metrica_rag(metrica: dict) -> None:
         collector.record_rag_search(metrica)
 
 
-def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
-    """Consulta KnowledgeBase (bge-m3/Ollama) se disponível; caso contrário, usa o ChromaDB local."""
+def _buscar_trechos_brutos(
+    pergunta: str,
+    k: int = TOP_K * 4,
+    *,
+    limiar_primario: float | None = None,
+    permitir_fallback_local: bool = True,
+) -> list[dict]:
+    """Consulta KnowledgeBase (bge-m3/Ollama) reutilizado; se indisponível/vazio, usa ChromaDB local."""
     mapa = _mapa_programas()
     node_atual = get_current_node() or "retriever"
     inicio_total = time.perf_counter()
     fallback_reason: str | None = None
+    limiar_efetivo = _obter_limiar_primario() if limiar_primario is None else float(limiar_primario)
+    primary_attempt_ms = 0.0
+    primary_embedding_ms = 0.0
+    primary_chromadb_ms = 0.0
+    primary_query_expanded = False
+    primary_raw_chunks = 0
 
     if VECTOR_DB_PATH.exists():
-        kb = None
+        inicio_primario = time.perf_counter()
         try:
-            kb = KnowledgeBase(path=VECTOR_DB_PATH)
-            resultados_kb = kb.search(pergunta, limit=k)
-            kb_metrics = getattr(kb, "_last_search_metrics", None) or {}
+            kb = _obter_knowledge_base()
+            resultados_kb = (
+                kb.search(pergunta, limit=k, min_similarity=limiar_efetivo)
+                if kb is not None
+                else []
+            )
+            primary_attempt_ms = round((time.perf_counter() - inicio_primario) * 1000.0, 2)
+            kb_metrics = (getattr(kb, "_last_search_metrics", None) or {}) if kb is not None else {}
+            primary_embedding_ms = float(kb_metrics.get("embedding_ms", 0.0) or 0.0)
+            primary_chromadb_ms = float(kb_metrics.get("chromadb_query_ms", 0.0) or 0.0)
+            primary_query_expanded = bool(kb_metrics.get("query_expanded", False))
+            primary_raw_chunks = int(kb_metrics.get("raw_chunks_count", 0) or 0)
             if resultados_kb:
                 saida = []
                 for item in resultados_kb:
@@ -119,6 +241,7 @@ def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
                         {
                             "texto": item["text"],
                             "similaridade": float(item["similarity"]),
+                            "motor": MOTOR_PRIMARIO,
                             "meta": {
                                 "arquivo": pid,
                                 "programa": row.get("programa") or item.get("program_name", ""),
@@ -134,15 +257,17 @@ def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
                 _emitir_metrica_rag(
                     {
                         "node": node_atual,
-                        "engine": "ollama_bge_m3",
+                        "engine": MOTOR_PRIMARIO,
                         "fallback_triggered": False,
                         "fallback_reason": None,
-                        "query_expanded": bool(kb_metrics.get("query_expanded", False)),
+                        "query_expanded": primary_query_expanded,
                         "top_k": k,
-                        "similarity_threshold": kb_metrics.get("similarity_threshold"),
+                        "similarity_threshold": kb_metrics.get("similarity_threshold", limiar_efetivo),
                         "total_ms": round((time.perf_counter() - inicio_total) * 1000.0, 2),
-                        "embedding_ms": kb_metrics.get("embedding_ms", 0.0),
-                        "chromadb_query_ms": kb_metrics.get("chromadb_query_ms", 0.0),
+                        "primary_attempt_ms": primary_attempt_ms,
+                        "fallback_init_ms": 0.0,
+                        "embedding_ms": primary_embedding_ms,
+                        "chromadb_query_ms": primary_chromadb_ms,
                         "raw_chunks_count": kb_metrics.get("raw_chunks_count", len(saida)),
                         "filtered_chunks_count": kb_metrics.get("filtered_chunks_count", len(saida)),
                         "programs_returned_count": len({item["meta"]["arquivo"] for item in saida}),
@@ -155,12 +280,36 @@ def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
                 return saida
             fallback_reason = "empty_primary_result"
         except ModelUnavailableError:
+            primary_attempt_ms = round((time.perf_counter() - inicio_primario) * 1000.0, 2)
             fallback_reason = "ollama_unavailable"
-        finally:
-            if kb is not None:
-                kb.close()
     else:
         fallback_reason = "index_missing"
+
+    if not permitir_fallback_local:
+        _emitir_metrica_rag(
+            {
+                "node": node_atual,
+                "engine": MOTOR_PRIMARIO,
+                "fallback_triggered": False,
+                "fallback_reason": None,
+                "query_expanded": primary_query_expanded,
+                "top_k": k,
+                "similarity_threshold": limiar_efetivo,
+                "total_ms": round((time.perf_counter() - inicio_total) * 1000.0, 2),
+                "primary_attempt_ms": primary_attempt_ms,
+                "fallback_init_ms": 0.0,
+                "embedding_ms": primary_embedding_ms,
+                "chromadb_query_ms": primary_chromadb_ms,
+                "raw_chunks_count": primary_raw_chunks,
+                "filtered_chunks_count": 0,
+                "programs_returned_count": 0,
+                "similarity_min": None,
+                "similarity_avg": None,
+                "similarity_max": None,
+                "zero_hit": True,
+            }
+        )
+        return []
 
     log_event(
         "application",
@@ -168,24 +317,28 @@ def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
         component="sistema_multiagente.rag",
         level="WARNING",
         node=node_atual,
-        engine="chromadb_local_fallback",
+        engine=MOTOR_FALLBACK_LOCAL,
         fallback_reason=fallback_reason,
     )
 
+    inicio_fb_init = time.perf_counter()
     col = _abrir_colecao_local()
+    fallback_init_ms = round((time.perf_counter() - inicio_fb_init) * 1000.0, 2)
     total = col.count()
     if total == 0:
         _emitir_metrica_rag(
             {
                 "node": node_atual,
-                "engine": "chromadb_local_fallback",
+                "engine": MOTOR_FALLBACK_LOCAL,
                 "fallback_triggered": True,
                 "fallback_reason": fallback_reason,
                 "query_expanded": False,
                 "top_k": k,
                 "similarity_threshold": LIMIAR_SIMILARIDADE,
                 "total_ms": round((time.perf_counter() - inicio_total) * 1000.0, 2),
-                "embedding_ms": 0.0,
+                "primary_attempt_ms": primary_attempt_ms,
+                "fallback_init_ms": fallback_init_ms,
+                "embedding_ms": primary_embedding_ms,
                 "chromadb_query_ms": 0.0,
                 "raw_chunks_count": 0,
                 "filtered_chunks_count": 0,
@@ -212,6 +365,7 @@ def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
             {
                 "texto": doc,
                 "similaridade": 1.0 - float(dist),
+                "motor": MOTOR_FALLBACK_LOCAL,
                 "meta": {
                     "arquivo": pid,
                     "programa": row.get("programa") or meta.get("program_name", ""),
@@ -229,14 +383,16 @@ def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
     _emitir_metrica_rag(
         {
             "node": node_atual,
-            "engine": "chromadb_local_fallback",
+            "engine": MOTOR_FALLBACK_LOCAL,
             "fallback_triggered": True,
             "fallback_reason": fallback_reason,
             "query_expanded": query_expanded,
             "top_k": k,
             "similarity_threshold": LIMIAR_SIMILARIDADE,
             "total_ms": round((time.perf_counter() - inicio_total) * 1000.0, 2),
-            "embedding_ms": 0.0,
+            "primary_attempt_ms": primary_attempt_ms,
+            "fallback_init_ms": fallback_init_ms,
+            "embedding_ms": primary_embedding_ms,
             "chromadb_query_ms": chromadb_query_ms,
             "raw_chunks_count": len(saida_local),
             "filtered_chunks_count": len(acima_limiar),
@@ -250,25 +406,135 @@ def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
     return saida_local
 
 
+def _renderizar_ficha_compacta(row: dict[str, str]) -> str:
+    """Renderiza ficha oficial sem duplicação de metadados ou URLs/datas, preservando âncoras RIA02."""
+    linhas = [f"Programa oficial: {row['programa']}"]
+    nome_atual = (row.get("nome_atual_encontrado_2026") or "").strip()
+    if _valor_informativo(nome_atual) and nome_atual.casefold() != row["programa"].casefold():
+        linhas.append(f"Nome atual indicado na planilha: {nome_atual}")
+    linhas.extend(
+        [
+            f"Órgão responsável: {row['orgao_responsavel']}",
+            f"Esfera: {row['esfera']} | Categoria: {row['categoria']}",
+            f"Descrição: {row['descricao_categoria']}",
+            f"Tipo de benefício: {row['tipo_beneficio']}",
+            "",
+            "## Público e critérios",
+            f"Público-alvo: {row['descricao_publico_alvo'] or 'Não especificado no documento de origem.'}",
+            f"Critérios: {row['criterios_elegibilidade_resumidos'] or 'Não especificados no documento de origem.'}",
+            f"Status dos critérios no documento: {row['status_criterio']}",
+            "",
+            "## Legislação",
+            f"Legislação base: {row['legislacao_base'] or 'Não informada'}",
+        ]
+    )
+    if _valor_informativo(row.get("regulamentacao_principal", "")):
+        linhas.append(f"Regulamentação principal: {row['regulamentacao_principal']}")
+    if _valor_informativo(row.get("atualizacao_normativa_recente", "")):
+        linhas.append(f"Atualização normativa recente: {row['atualizacao_normativa_recente']}")
+    if _valor_informativo(row.get("observacoes_legislacao", "")):
+        linhas.append(f"Observações: {row['observacoes_legislacao']}")
+    if _valor_informativo(row.get("observacoes_validacao", "")):
+        linhas.append(f"Observações de validação: {row['observacoes_validacao']}")
+    return "\n".join(linhas)
+
+
 def montar_contexto(programas: list[dict]) -> str:
-    """Renderiza as fichas completas dos programas recuperados no formato documental estruturado."""
+    """Renderiza as fichas compactas dos programas recuperados no formato documental estruturado."""
     mapa = _mapa_programas()
     blocos = []
     for i, item in enumerate(programas, 1):
         meta = item["meta"]
         pid = meta["arquivo"]
         row = mapa.get(pid)
-        corpo = render_program_document(row).strip() if row else item.get("texto", "").strip()
+        if row:
+            corpo = _renderizar_ficha_compacta(row)
+        else:
+            corpo = (
+                f"Programa oficial: {meta['programa']}\n"
+                f"Órgão responsável: {meta['orgao']}\n"
+                f"Esfera: {meta['esfera']} | Categoria: {meta['categoria']}\n\n"
+                f"{item.get('texto', '').strip()}"
+            )
         blocos.append(
             f"=== DOCUMENTO {i} (similaridade: {item['similaridade']:.2f}) ===\n"
-            f"Programa oficial: {meta['programa']}\n"
-            f"Órgão responsável: {meta['orgao']}\n"
-            f"Esfera: {meta['esfera']} | Categoria: {meta['categoria']}\n"
-            f"Fonte documental: {meta['fonte']}\n"
-            f"URL oficial: {meta['url']}\n\n"
             f"{corpo}"
         )
     return "\n\n".join(blocos)
+
+
+def _formatar_base_legal_oficial(dados: dict[str, str]) -> str:
+    """Combina legislação base, regulamentação e atualização recente sem duplicatas textuais."""
+    partes: list[str] = []
+    for chave in (
+        "legislacao_base",
+        "regulamentacao_principal",
+        "regulamentacao",
+        "atualizacao_normativa_recente",
+        "atualizacao_recente",
+    ):
+        valor = (dados.get(chave) or "").strip()
+        if not _valor_informativo(valor):
+            continue
+        valor_cf = valor.casefold()
+        if any(valor_cf == p.casefold() or valor_cf in p.casefold() for p in partes):
+            continue
+        partes.append(valor)
+    return "; ".join(partes)
+
+
+def hidratar_analise_elegibilidade(
+    analise: dict | None,
+    documentos: list[str] | None = None,
+) -> dict:
+    """Hidrata deterministicamente orgao_responsavel e base_legal a partir do CSV homologado (e fichas recuperadas)."""
+    if not isinstance(analise, dict):
+        return {"programas_avaliados": [], "resumo_parecer": ""}
+
+    mapa_csv = _mapa_programas()
+    por_slug: dict[str, dict[str, str]] = dict(mapa_csv)
+    for row in mapa_csv.values():
+        nome_atual = (row.get("nome_atual_encontrado_2026") or "").strip()
+        if nome_atual:
+            por_slug.setdefault(slug(nome_atual), row)
+
+    fichas_docs: dict[str, dict[str, str]] = {}
+    for doc in documentos or []:
+        ficha = _extrair_ficha_documento(doc)
+        if ficha.get("programa"):
+            fichas_docs.setdefault(slug(ficha["programa"]), ficha)
+        if ficha.get("nome_atual"):
+            fichas_docs.setdefault(slug(ficha["nome_atual"]), ficha)
+
+    hidratados: list[dict] = []
+    for item in analise.get("programas_avaliados") or []:
+        if not isinstance(item, dict):
+            continue
+        novo = dict(item)
+        nome = str(novo.get("nome_programa") or "").strip()
+        chave = slug(nome) if nome else ""
+        row = por_slug.get(chave)
+        ficha = fichas_docs.get(chave)
+
+        if not str(novo.get("orgao_responsavel") or "").strip():
+            orgao = (
+                (row.get("orgao_responsavel") if row else "")
+                or (ficha.get("orgao") if ficha else "")
+                or ""
+            ).strip()
+            novo["orgao_responsavel"] = orgao
+
+        if not str(novo.get("base_legal") or "").strip():
+            base_legal = (
+                _formatar_base_legal_oficial(row)
+                if row
+                else (_formatar_base_legal_oficial(ficha) if ficha else "")
+            )
+            novo["base_legal"] = base_legal
+
+        hidratados.append(novo)
+
+    return {**analise, "programas_avaliados": hidratados}
 
 
 _EXPRESSOES_FIGURADAS = tuple(
@@ -498,16 +764,42 @@ def _dividir_contexto(contexto: str) -> list[str]:
     return [bloco.strip() for bloco in re.split(r"(?m)^(?==== DOCUMENTO \d+)", contexto) if bloco.strip()]
 
 
-def _buscar_por_consulta(
-    consulta: str,
-    k_busca: int,
+def _prioridade_motor(trecho: dict) -> int:
+    """Garante precedência do espaço vetorial primário (bge-m3) sobre o fallback local."""
+    return 1 if trecho.get("motor") == MOTOR_PRIMARIO else 0
+
+
+def _mesclar_trechos_por_motor(destino: dict[str, dict], parciais: dict[str, dict]) -> None:
+    """Mescla candidatos sem sobrescrever hits do motor primário por scores do fallback local."""
+    for arquivo, trecho in parciais.items():
+        atual = destino.get(arquivo)
+        if atual is None:
+            destino[arquivo] = trecho
+            continue
+        chave_novo = (_prioridade_motor(trecho), float(trecho["similaridade"]))
+        chave_atual = (_prioridade_motor(atual), float(atual["similaridade"]))
+        if chave_novo > chave_atual:
+            destino[arquivo] = trecho
+
+
+def _ordenar_programas(trechos) -> list[dict]:
+    """Ordena candidatos priorizando o motor primário e, dentro do mesmo motor, maior similaridade."""
+    return sorted(
+        trechos,
+        key=lambda t: (_prioridade_motor(t), float(t["similaridade"])),
+        reverse=True,
+    )
+
+
+def _filtrar_trechos_por_programa(
+    trechos: list[dict],
     limiar_similaridade: float = LIMIAR_SIMILARIDADE,
     categoria: Optional[str] = None,
     esfera: Optional[str] = None,
 ) -> dict[str, dict]:
-    """Executa uma busca vetorial deduplicada por programa respeitando limiar e filtros opcionais."""
+    """Filtra e deduplica trechos por programa respeitando limiar, filtros e motor."""
     melhores: dict[str, dict] = {}
-    for trecho in _buscar_trechos_brutos(consulta, k=k_busca):
+    for trecho in trechos:
         meta = trecho["meta"]
         if trecho["similaridade"] < limiar_similaridade:
             continue
@@ -515,10 +807,31 @@ def _buscar_por_consulta(
             continue
         if esfera and meta.get("esfera", "").lower() != esfera.lower():
             continue
-        atual = melhores.get(meta["arquivo"])
-        if atual is None or trecho["similaridade"] > atual["similaridade"]:
-            melhores[meta["arquivo"]] = trecho
+        _mesclar_trechos_por_motor(melhores, {meta["arquivo"]: trecho})
     return melhores
+
+
+def _buscar_por_consulta(
+    consulta: str,
+    k_busca: int,
+    limiar_similaridade: float = LIMIAR_SIMILARIDADE,
+    categoria: Optional[str] = None,
+    esfera: Optional[str] = None,
+    *,
+    permitir_fallback_local: bool = True,
+) -> dict[str, dict]:
+    """Executa uma busca vetorial deduplicada por programa respeitando limiar e filtros opcionais."""
+    trechos = _buscar_trechos_brutos(
+        consulta,
+        k=k_busca,
+        permitir_fallback_local=permitir_fallback_local,
+    )
+    return _filtrar_trechos_por_programa(
+        trechos,
+        limiar_similaridade=limiar_similaridade,
+        categoria=categoria,
+        esfera=esfera,
+    )
 
 
 def recuperar_documentos_com_perfil(
@@ -529,25 +842,29 @@ def recuperar_documentos_com_perfil(
     categoria: Optional[str] = None,
     esfera: Optional[str] = None,
 ) -> dict:
-    """Busca pelo relato original e pela consulta enriquecida, aplica filtros e deduplica por programa."""
+    """Prioriza a consulta enriquecida (evitando busca redundante e mistura de motores) e deduplica."""
     query_busca = montar_query_enriquecida(mensagem_usuario, perfil_extraido)
-    consultas = list(dict.fromkeys([mensagem_usuario, query_busca]))
+    melhores = _buscar_por_consulta(
+        query_busca,
+        k_busca=k * 4,
+        limiar_similaridade=limiar_similaridade,
+        categoria=categoria,
+        esfera=esfera,
+    )
 
-    melhores: dict[str, dict] = {}
-    for consulta in consultas:
+    if query_busca != mensagem_usuario and len(melhores) < k:
+        tem_primario = any(t.get("motor") == MOTOR_PRIMARIO for t in melhores.values())
         parciais = _buscar_por_consulta(
-            consulta,
+            mensagem_usuario,
             k_busca=k * 4,
             limiar_similaridade=limiar_similaridade,
             categoria=categoria,
             esfera=esfera,
+            permitir_fallback_local=not tem_primario,
         )
-        for arquivo, trecho in parciais.items():
-            atual = melhores.get(arquivo)
-            if atual is None or trecho["similaridade"] > atual["similaridade"]:
-                melhores[arquivo] = trecho
+        _mesclar_trechos_por_motor(melhores, parciais)
 
-    programas = sorted(melhores.values(), key=lambda t: t["similaridade"], reverse=True)[:k]
+    programas = _ordenar_programas(melhores.values())[:k]
     contexto = montar_contexto(programas) if programas else ""
     return {
         "query_busca": query_busca,
@@ -579,29 +896,25 @@ def executar_buscas_rewoo(
         esfera = (passo.get("esfera") or "").strip() or None
 
         queries_executadas.append(f"{id_ev}: {query_passo}")
-        parciais = _buscar_por_consulta(
-            query_passo,
-            k_busca=max(k_por_passo * 4, 8),
+        trechos_passo = _buscar_trechos_brutos(query_passo, k=max(k_por_passo * 4, 8))
+        parciais = _filtrar_trechos_por_programa(
+            trechos_passo,
             limiar_similaridade=limiar_similaridade,
             categoria=categoria,
             esfera=esfera,
         )
         if not parciais and (categoria or esfera):
-            parciais = _buscar_por_consulta(
-                query_passo,
-                k_busca=max(k_por_passo * 4, 8),
+            parciais = _filtrar_trechos_por_programa(
+                trechos_passo,
                 limiar_similaridade=limiar_similaridade,
             )
 
-        progs_passo = sorted(parciais.values(), key=lambda t: t["similaridade"], reverse=True)[:k_por_passo]
+        progs_passo = _ordenar_programas(parciais.values())[:k_por_passo]
         ctx_passo = montar_contexto(progs_passo) if progs_passo else ""
         evidencias_rewoo[id_ev] = _dividir_contexto(ctx_passo)
 
         for prog in progs_passo:
-            arq = prog["meta"]["arquivo"]
-            atual = melhores_globais.get(arq)
-            if atual is None or prog["similaridade"] > atual["similaridade"]:
-                melhores_globais[arq] = prog
+            _mesclar_trechos_por_motor(melhores_globais, {prog["meta"]["arquivo"]: prog})
 
     if len(melhores_globais) < k_total:
         complementar = recuperar_documentos_com_perfil(
@@ -613,9 +926,7 @@ def executar_buscas_rewoo(
                 melhores_globais[arq] = prog
 
     limite_final = max(k_total, len(passos or []))
-    programas_consolidados = sorted(
-        melhores_globais.values(), key=lambda t: t["similaridade"], reverse=True
-    )[:limite_final]
+    programas_consolidados = _ordenar_programas(melhores_globais.values())[:limite_final]
     contexto = montar_contexto(programas_consolidados) if programas_consolidados else ""
 
     return {
