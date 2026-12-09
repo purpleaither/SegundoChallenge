@@ -147,6 +147,57 @@ class RetrievalTests(unittest.TestCase):
 
         self.assertEqual(results, [])
 
+    def test_search_accepts_custom_min_similarity_without_changing_default(self) -> None:
+        knowledge_base = KnowledgeBase(client=self.client)
+        knowledge_base.replace(
+            [source_chunk("medio", "bolsa", "Bolsa Família", "Transferência de renda.")],
+            [[0.48, 0.877268]],  # cos([1, 0], [0.48, 0.877268]) ~= 0.48
+        )
+
+        with patch("RAG.rag.embed_texts", return_value=[[1.0, 0.0]]):
+            default_results = knowledge_base.search("auxílio")
+            custom_results = knowledge_base.search("auxílio", min_similarity=0.45)
+
+        self.assertEqual(default_results, [])
+        self.assertEqual([item["program_id"] for item in custom_results], ["bolsa"])
+        self.assertAlmostEqual(
+            knowledge_base._last_search_metrics["similarity_threshold"],
+            0.45,
+            places=3,
+        )
+
+    def test_request_ollama_uses_configurable_timeout_below_110s(self) -> None:
+        import json
+        import os
+
+        self.assertLess(rag.OLLAMA_EMBED_TIMEOUT, 110.0)
+        captured_timeouts: list[float] = []
+
+        class _FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps({"embeddings": [[1.0, 0.0]]}).encode("utf-8")
+
+        def _fake_urlopen(_req, timeout=None):
+            captured_timeouts.append(timeout)
+            return _FakeResp()
+
+        with (
+            patch.object(rag, "urlopen", side_effect=_fake_urlopen),
+            patch.dict(os.environ, {"OLLAMA_EMBED_TIMEOUT": "12"}, clear=False),
+        ):
+            rag.embed_texts(["teste"])
+            rag.embed_texts(["lote"], timeout=90.0)
+
+        self.assertEqual(captured_timeouts, [12.0, 90.0])
+
     def test_answer_uses_curated_fields_without_a_generation_model(self) -> None:
         source = {
             "agency_id": "MDS",

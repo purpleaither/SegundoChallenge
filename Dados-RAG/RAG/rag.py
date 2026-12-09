@@ -52,6 +52,10 @@ VECTOR_DB_PATH = Path(os.environ.get("VECTOR_DB_PATH") or DEFAULT_VECTOR_DB_PATH
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_EMBEDDING_MODEL = os.environ.get("OLLAMA_EMBEDDING_MODEL", "bge-m3")
 RAG_MIN_SIMILARITY = float(os.environ.get("RAG_MIN_SIMILARITY", "0.532"))
+DEFAULT_OLLAMA_EMBED_TIMEOUT = 15.0
+OLLAMA_EMBED_TIMEOUT = float(
+    os.environ.get("OLLAMA_EMBED_TIMEOUT", str(DEFAULT_OLLAMA_EMBED_TIMEOUT))
+)
 OLLAMA_EVALUATION_MODEL = os.environ.get("OLLAMA_EVALUATION_MODEL", "qwen2.5:3b")
 COLLECTION_NAME = "fontes_oficiais_df"
 DATASET_VERSION = "programas-sociais-legislacao-v3"
@@ -98,6 +102,25 @@ class ModelUnavailableError(RuntimeError):
 
 if not 0 <= RAG_MIN_SIMILARITY <= 1:
     raise ValueError("RAG_MIN_SIMILARITY precisa estar entre 0 e 1.")
+if OLLAMA_EMBED_TIMEOUT <= 0:
+    raise ValueError("OLLAMA_EMBED_TIMEOUT precisa ser maior que zero.")
+
+
+def _resolve_ollama_timeout(timeout: float | None = None) -> float:
+    if timeout is not None:
+        resolved = float(timeout)
+        if resolved <= 0:
+            raise ValueError("O timeout do Ollama precisa ser maior que zero.")
+        return resolved
+    raw_env = os.environ.get("OLLAMA_EMBED_TIMEOUT", "").strip()
+    if raw_env:
+        try:
+            parsed = float(raw_env)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return OLLAMA_EMBED_TIMEOUT
 
 
 @dataclass(frozen=True)
@@ -158,19 +181,24 @@ def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVE
     return chunks
 
 
-def request_ollama(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+def request_ollama(
+    endpoint: str,
+    payload: dict[str, Any],
+    timeout: float | None = None,
+) -> dict[str, Any]:
     request = Request(
         f"{OLLAMA_URL}{endpoint}",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    resolved_timeout = _resolve_ollama_timeout(timeout)
     model_name = payload.get("model") if isinstance(payload.get("model"), str) else OLLAMA_EMBEDDING_MODEL
     batch_input = payload.get("input")
     batch_size = len(batch_input) if isinstance(batch_input, list) else (1 if isinstance(batch_input, str) else None)
     start = time.perf_counter()
     try:
-        with urlopen(request, timeout=120) as response:
+        with urlopen(request, timeout=resolved_timeout) as response:
             http_status = getattr(response, "status", 200)
             result = json.loads(response.read().decode("utf-8"))
     except (OSError, URLError, TimeoutError, json.JSONDecodeError) as exc:
@@ -250,10 +278,12 @@ def request_ollama(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def embed_texts(texts: list[str]) -> list[list[float]]:
-    result = request_ollama(
-        "/api/embed",
-        {"model": OLLAMA_EMBEDDING_MODEL, "input": texts},
+def embed_texts(texts: list[str], timeout: float | None = None) -> list[list[float]]:
+    payload = {"model": OLLAMA_EMBEDDING_MODEL, "input": texts}
+    result = (
+        request_ollama("/api/embed", payload, timeout=timeout)
+        if timeout is not None
+        else request_ollama("/api/embed", payload)
     )
     embeddings = result.get("embeddings")
     if (
@@ -358,10 +388,19 @@ class KnowledgeBase:
             embeddings=embeddings,
         )
 
-    def search(self, question: str, limit: int = 4) -> list[dict[str, Any]]:
+    def search(
+        self,
+        question: str,
+        limit: int = 4,
+        min_similarity: float | None = None,
+    ) -> list[dict[str, Any]]:
         total_start = time.perf_counter()
+        threshold = RAG_MIN_SIMILARITY if min_similarity is None else float(min_similarity)
+        if not 0 <= threshold <= 1:
+            raise ValueError("min_similarity precisa estar entre 0 e 1.")
         collection_count = self._collection.count()
         if not collection_count or limit <= 0:
+            self._last_search_metrics = None
             return []
         expanded_question = expand_question(question)
         query_expanded = expanded_question != question
@@ -393,7 +432,7 @@ class KnowledgeBase:
             if not isinstance(text, str) or not isinstance(metadata, dict):
                 continue
             similarity = 1 - float(distance)
-            if similarity < RAG_MIN_SIMILARITY:
+            if similarity < threshold:
                 continue
             filtered_chunks_count += 1
             program_id = metadata.get("program_id") or metadata.get("title", text)
@@ -434,7 +473,7 @@ class KnowledgeBase:
             "fallback_reason": None,
             "query_expanded": query_expanded,
             "top_k": limit,
-            "similarity_threshold": RAG_MIN_SIMILARITY,
+            "similarity_threshold": threshold,
             "total_ms": total_ms,
             "embedding_ms": embedding_ms,
             "chromadb_query_ms": chromadb_query_ms,
