@@ -1,6 +1,7 @@
 import io
 import unittest
 import wave
+from unittest.mock import patch
 from types import SimpleNamespace
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -17,6 +18,8 @@ class SttTests(unittest.TestCase):
     def setUp(self):
         self.previous=stt.model
         self.previous_preview=stt.preview_model
+        self.previous_single=stt.SINGLE_MODEL
+        stt.SINGLE_MODEL=False
         self.calls=[]
         def transcribe(audio,**kwargs):
             self.calls.append(kwargs)
@@ -27,6 +30,7 @@ class SttTests(unittest.TestCase):
     def tearDown(self):
         stt.model=self.previous
         stt.preview_model=self.previous_preview
+        stt.SINGLE_MODEL=self.previous_single
         self.client.close()
     def test_transcription_and_health(self):
         self.assertEqual(self.client.get('/api/stt/health').status_code,200)
@@ -39,6 +43,29 @@ class SttTests(unittest.TestCase):
         r=self.client.post('/api/stt?preview=true',content=wav(),headers={'Content-Type':'audio/wav'})
         self.assertEqual(r.status_code,200)
         self.assertEqual(self.calls[0]['beam_size'],3)
+
+    def test_single_model_releases_preview_before_final_allocation(self):
+        stt.SINGLE_MODEL=True
+        stt.model=None
+        def create(name):
+            self.assertIsNone(stt.preview_model)
+            self.assertEqual(name,stt.MODEL_NAME)
+            return SimpleNamespace(transcribe=lambda *a,**k:(iter([]),None))
+        with patch.object(stt,'create_model',side_effect=create) as factory:
+            self.assertEqual(self.client.post('/api/stt',content=wav(),headers={'Content-Type':'audio/wav'}).status_code,200)
+            self.assertEqual(self.client.post('/api/stt',content=wav(),headers={'Content-Type':'audio/wav'}).status_code,200)
+            self.assertEqual(factory.call_count,1)
+
+    def test_single_model_releases_final_before_preview_allocation(self):
+        stt.SINGLE_MODEL=True
+        stt.preview_model=None
+        def create(name):
+            self.assertIsNone(stt.model)
+            self.assertEqual(name,stt.PREVIEW_MODEL_NAME)
+            return SimpleNamespace(transcribe=lambda *a,**k:(iter([]),None))
+        with patch.object(stt,'create_model',side_effect=create):
+            self.assertEqual(self.client.post('/api/stt?preview=true',content=wav(),headers={'Content-Type':'audio/wav'}).status_code,200)
+            self.assertEqual(self.client.get('/api/stt/health').status_code,200)
 
     def test_invalid_empty_and_oversize(self):
         for data,mime,status in [(b'x','text/plain',415),(b'','audio/wav',422),(b'x','audio/wav',422),(b'x'*(stt.MAX_BYTES+1),'audio/webm',413)]:

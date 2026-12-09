@@ -3,6 +3,8 @@
 import atexit
 import os
 import re
+import threading
+from functools import wraps
 import sys
 import threading
 import time
@@ -203,14 +205,21 @@ def _emitir_metrica_rag(metrica: dict) -> None:
         collector.record_rag_search(metrica)
 
 
-def _buscar_trechos_brutos(
-    pergunta: str,
-    k: int = TOP_K * 4,
-    *,
-    limiar_primario: float | None = None,
-    permitir_fallback_local: bool = True,
-) -> list[dict]:
-    """Consulta KnowledgeBase (bge-m3/Ollama) reutilizado; se indisponível/vazio, usa ChromaDB local."""
+_retrieval_lock = threading.RLock()
+
+
+def _serialized_retrieval(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        # Chroma shares clients by path; protect creation, search and close.
+        with _retrieval_lock:
+            return fn(*args, **kwargs)
+    return wrapped
+
+
+@_serialized_retrieval
+def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
+    """Consulta KnowledgeBase (bge-m3/Ollama) se disponível; caso contrário, usa o ChromaDB local."""
     mapa = _mapa_programas()
     node_atual = get_current_node() or "retriever"
     inicio_total = time.perf_counter()
