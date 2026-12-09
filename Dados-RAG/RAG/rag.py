@@ -58,7 +58,7 @@ OLLAMA_EMBED_TIMEOUT = float(
 )
 OLLAMA_EVALUATION_MODEL = os.environ.get("OLLAMA_EVALUATION_MODEL", "qwen2.5:3b")
 COLLECTION_NAME = "fontes_oficiais_df"
-DATASET_VERSION = "programas-sociais-legislacao-v3"
+DATASET_VERSION = "programas-sociais-legislacao-v4"
 CHUNK_SIZE = 1200
 CHUNK_OVERLAP = 180
 NO_CONTEXT_RESPONSE = (
@@ -71,29 +71,55 @@ QUERY_EXPANSIONS = {
     "absorv": "dignidade menstrual absorventes",
     "agua": "cisternas tarifa social agua saneamento",
     "aluguel": "moradia habitacao",
+    "aposentadoria": "pessoa idosa BPC beneficio prestacao continuada",
+    "autis": "pessoa com deficiencia TEA BPC beneficio prestacao continuada",
     "baixa renda": "CadÚnico pobreza transferência de renda Bolsa Família",
-    "botij": "auxilio gas GLP",
     "bebe": "primeira infancia criancas",
+    "bico": "trabalho informal baixa renda Bolsa Familia transferencia de renda CadUnico",
+    "botij": "auxilio gas GLP Gas do Povo",
+    "casa": "moradia habitacao",
     "cesta": "alimentos distribuicao seguranca alimentar",
     "comida": "alimentos seguranca alimentar cesta",
+    "conta propria": "trabalho informal baixa renda Bolsa Familia transferencia de renda CadUnico",
     "deficien": "pessoa com deficiencia BPC auxilio inclusao",
+    "desempreg": "baixa renda transferencia de renda Bolsa Familia",
     "dona de casa": "INSS facultativo baixa renda contribuicao previdenciaria trabalho domestico",
-    "desempreg": "baixa renda transferencia de renda",
-    "ensino medio": "Pe-de-Meia ensino medio",
+    "ensino medio": "Pe-de-Meia ensino medio incentivo financeiro educacional",
+    "escola publica": "Pe-de-Meia educacao basica rede publica Internet Brasil",
     "faculdade": "ensino superior FIES PNAES Sisu",
+    "faxina": "trabalho informal baixa renda Bolsa Familia transferencia de renda CadUnico",
     "fome": "inseguranca alimentar distribuicao de alimentos",
-    "gas": "auxilio gas GLP",
+    "gas": "auxilio gas GLP Gas do Povo",
     "gestant": "primeira infancia acompanhamento",
-    "idos": "pessoa idosa BPC",
+    "idos": "pessoa idosa BPC beneficio prestacao continuada",
+    "informal": "trabalho informal baixa renda Bolsa Familia transferencia de renda CadUnico",
     "inss": "facultativo baixa renda contribuicao previdenciaria trabalho domestico",
-    "luz": "energia eletrica tarifa social",
+    "laudo": "pessoa com deficiencia BPC beneficio prestacao continuada",
+    "luz": "energia eletrica tarifa social Luz do Povo",
+    "mae solo": "Bolsa Familia transferencia de renda familia pobreza CadUnico",
     "mae solteira": "Bolsa Familia transferencia de renda familia pobreza CadUnico",
     "onib": "passe livre transporte interestadual",
+    "pai solo": "Bolsa Familia transferencia de renda familia pobreza CadUnico",
+    "pcd": "pessoa com deficiencia BPC auxilio inclusao",
     "remedio": "medicamentos farmacia popular",
     "roca": "rural agricultura familiar",
-    "casa": "moradia habitacao",
     "seca": "cisternas agua zona rural",
+    "sem carteira": "trabalho informal baixa renda Bolsa Familia transferencia de renda CadUnico",
+    "tea": "pessoa com deficiencia autismo BPC beneficio prestacao continuada",
 }
+
+_PADRAO_INSS_NEGATIVO = re.compile(
+    r"\b(?:nunca\s+pagou|nao\s+pagou|sem\s+contribuir|sem\s+contribuicao|nao\s+contribui\w*|sem)\s+(?:o\s+)?inss\b",
+    re.IGNORECASE,
+)
+_PADRAO_FOCO_EXCLUSIVO_EDUCACAO_OU_GAS = re.compile(
+    r"\b(?:pe[- ]de[- ]meia|ensino\s+medio|auxilio\s+gas|gas\s+do\s+povo|botij\w*|glp)\b",
+    re.IGNORECASE,
+)
+_PADRAO_FOCO_RENDA_FAMILIA = re.compile(
+    r"\b(?:bolsa\s+familia|transferencia\s+de\s+renda|mae\s+sol\w*|desempreg\w*|faxina|sem\s+carteira|pobreza)\b",
+    re.IGNORECASE,
+)
 
 
 class ModelUnavailableError(RuntimeError):
@@ -144,15 +170,31 @@ def expand_question(question: str) -> str:
     normalized = "".join(
         character for character in decomposed if not unicodedata.combining(character)
     )
-    expansions = [
-        expansion
-        for term, expansion in QUERY_EXPANSIONS.items()
-        if re.search(rf"\b{re.escape(term)}", normalized)
-        and not (
-            term == "casa"
-            and re.search(r"\bdona de casa\b", normalized)
-        )
-    ]
+    inss_negativo = bool(_PADRAO_INSS_NEGATIVO.search(normalized)) and not bool(
+        re.search(r"\bdona de casa\b|\bfacultativo\b|\bpagar\s+(?:o\s+)?inss\b", normalized)
+    )
+    # Em subconsultas curtas focadas em educação (Pé-de-Meia) ou gás, evita que "baixa renda"
+    # injete "Bolsa Família" e derrube o programa-alvo no ranking vetorial.
+    subconsulta_tematica_especifica = (
+        len(normalized) <= 180
+        and bool(_PADRAO_FOCO_EXCLUSIVO_EDUCACAO_OU_GAS.search(normalized))
+        and not bool(_PADRAO_FOCO_RENDA_FAMILIA.search(normalized))
+    )
+    expansions: list[str] = []
+    for term, expansion in QUERY_EXPANSIONS.items():
+        if not re.search(rf"\b{re.escape(term)}", normalized):
+            continue
+        if term == "casa" and re.search(r"\bdona de casa\b", normalized):
+            continue
+        if term == "inss" and inss_negativo:
+            continue
+        if term == "baixa renda" and subconsulta_tematica_especifica:
+            continue
+        expansions.append(expansion)
+    # Idade explícita >= 65 anos indica potencial elegibilidade à pessoa idosa / BPC
+    # mesmo quando o cidadão não escreve a palavra "idoso/idosa".
+    if re.search(r"\b(?:6[5-9]|[7-9]\d)\s*anos\b", normalized):
+        expansions.append("pessoa idosa 65 anos BPC beneficio prestacao continuada")
     return " ".join(dict.fromkeys((question, *expansions)))
 
 
@@ -459,6 +501,9 @@ class KnowledgeBase:
                     "regulation": metadata.get("regulation", ""),
                     "recent_update": metadata.get("recent_update", ""),
                     "legislation_notes": metadata.get("legislation_notes", ""),
+                    "curated_legal_criteria": metadata.get("curated_legal_criteria", ""),
+                    "section": metadata.get("section", ""),
+                    "source_kind": metadata.get("source_kind", ""),
                     "distance": float(distance),
                     "similarity": similarity,
                 },

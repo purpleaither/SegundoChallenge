@@ -183,6 +183,48 @@ class ProgramDatasetTests(unittest.TestCase):
             )
             self.assertIn("Legislação base:", files[0].read_text(encoding="utf-8"))
 
+    def test_shared_laws_do_not_duplicate_identical_chunks_across_programs(self) -> None:
+        from RAG.dataset import NORMAS_AUXILIARES_OFICIAIS
+
+        rows = read_programs()
+        chunks = build_official_source_chunks(rows)
+
+        by_text: dict[str, set[str]] = {}
+        for chunk in chunks:
+            by_text.setdefault(chunk.text, set()).add(chunk.metadata["program_id"])
+        duplicates = {text: pids for text, pids in by_text.items() if len(pids) > 1}
+        self.assertEqual(duplicates, {})
+
+        peti_chunks = [
+            chunk
+            for chunk in chunks
+            if chunk.metadata["program_id"] == "programa-de-erradicacao-do-trabalho-infantil-peti"
+        ]
+        self.assertTrue(peti_chunks)
+        self.assertTrue(
+            all(
+                "trabalho infantil" in chunk.text.casefold() or "peti" in chunk.text.casefold()
+                for chunk in peti_chunks
+            )
+        )
+        self.assertFalse(any("Art. 20." in chunk.text for chunk in peti_chunks))
+
+        primeira_infancia_chunks = [
+            chunk
+            for chunk in chunks
+            if chunk.metadata["program_id"] == "primeira-infancia-no-suas-crianca-feliz"
+        ]
+        self.assertEqual(primeira_infancia_chunks, [])
+
+        bolsa = next(r for r in rows if r["programa"] == "Bolsa Família")
+        bpc = next(r for r in rows if r["programa"] == "Benefício de Prestação Continuada (BPC)")
+        self.assertIn("R$ 218,00", bolsa.get("criterios_legais_curados", ""))
+        self.assertIn("12.764/2012", bpc.get("criterios_legais_curados", ""))
+        self.assertIn("cadunico", NORMAS_AUXILIARES_OFICIAIS)
+        self.assertIn("tea_pcd", NORMAS_AUXILIARES_OFICIAIS)
+        for nota in NORMAS_AUXILIARES_OFICIAIS.values():
+            self.assertTrue(is_official_url(nota["url"]))
+
 
 if __name__ == "__main__":
     unittest.main()
