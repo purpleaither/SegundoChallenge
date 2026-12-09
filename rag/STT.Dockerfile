@@ -7,6 +7,7 @@ RUN for attempt in 1 2 3; do \
     done; exit 1
 RUN python -c "from faster_whisper import WhisperModel; [WhisperModel(name, device='cpu', compute_type='int8', download_root='/app/models') for name in ['small', 'large-v3-turbo']]"
 COPY stt_service.py .
+ENV STT_SINGLE_MODEL=1 STT_CPU_THREADS=2
 RUN useradd --create-home --uid 1000 app && chown -R app:app /app
 USER app
 EXPOSE 8002

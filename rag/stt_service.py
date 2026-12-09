@@ -1,6 +1,7 @@
 """Local Portuguese transcription. Request audio remains in memory."""
 import io
 import os
+import gc
 import threading
 from contextlib import asynccontextmanager
 
@@ -13,9 +14,43 @@ MAX_BYTES = 8 * 1024 * 1024
 MAX_SECONDS = 60
 MODEL_NAME = os.environ.get('STT_MODEL', 'large-v3-turbo')
 PREVIEW_MODEL_NAME = os.environ.get('STT_PREVIEW_MODEL', 'small')
+SINGLE_MODEL = os.environ.get('STT_SINGLE_MODEL', '0') == '1'
 model = None
 preview_model = None
 lock = threading.Lock()
+
+
+def create_model(name):
+    from faster_whisper import WhisperModel
+    return WhisperModel(name, device='cpu', compute_type='int8',
+        cpu_threads=int(os.environ.get('STT_CPU_THREADS', '2' if SINGLE_MODEL else '4')),
+        download_root=os.environ.get('STT_MODEL_DIR'), local_files_only=True)
+
+
+def select_model(preview):
+    """Called under lock: release the other model before allocating its replacement."""
+    global model, preview_model
+    if SINGLE_MODEL:
+        if MODEL_NAME == PREVIEW_MODEL_NAME:
+            if model is None:
+                model = create_model(MODEL_NAME)
+            preview_model = model
+        elif preview:
+            if model is not None:
+                model = None
+                gc.collect()
+            if preview_model is None:
+                preview_model = create_model(PREVIEW_MODEL_NAME)
+        else:
+            if preview_model is not None:
+                preview_model = None
+                gc.collect()
+            if model is None:
+                model = create_model(MODEL_NAME)
+    selected = preview_model if preview else model
+    if selected is None:
+        raise HTTPException(503, 'Transcrição indisponível. Tente novamente.')
+    return selected
 
 
 def decode_audio(data):
@@ -49,10 +84,8 @@ def transcribe(data, preview=False):
     if not lock.acquire(blocking=False):
         raise HTTPException(429, 'Transcrição ocupada. Tente novamente.', headers={'Retry-After':'1'})
     try:
-        selected = preview_model if preview else model
-        if selected is None:
-            raise HTTPException(503, 'Transcrição indisponível. Tente novamente.')
         audio = decode_audio(data)
+        selected = select_model(preview)
         segments, _ = selected.transcribe(audio, language='pt', beam_size=3 if preview else 5,
             vad_filter=True, vad_parameters={'min_silence_duration_ms': 500, 'speech_pad_ms': 300},
             condition_on_previous_text=True, temperature=0.0)
@@ -69,12 +102,10 @@ def transcribe(data, preview=False):
 @asynccontextmanager
 async def lifespan(app):
     global model, preview_model
-    from faster_whisper import WhisperModel
-    model = await run_in_threadpool(lambda: WhisperModel(MODEL_NAME, device='cpu', compute_type='int8', cpu_threads=4,
-        download_root=os.environ.get('STT_MODEL_DIR'), local_files_only=True))
-    preview_model = model if PREVIEW_MODEL_NAME == MODEL_NAME else await run_in_threadpool(lambda: WhisperModel(
-        PREVIEW_MODEL_NAME, device='cpu', compute_type='int8', cpu_threads=4,
-        download_root=os.environ.get('STT_MODEL_DIR'), local_files_only=True))
+    model = await run_in_threadpool(create_model, MODEL_NAME)
+    preview_model = model if PREVIEW_MODEL_NAME == MODEL_NAME else None
+    if preview_model is None and not SINGLE_MODEL:
+        preview_model = await run_in_threadpool(create_model, PREVIEW_MODEL_NAME)
     yield
     model = None
     preview_model = None
@@ -85,7 +116,7 @@ app = FastAPI(title='GuIA Social — STT', lifespan=lifespan)
 
 @app.get('/api/stt/health')
 def health():
-    if model is None or preview_model is None:
+    if (model is None and preview_model is None) or (not SINGLE_MODEL and (model is None or preview_model is None)):
         raise HTTPException(503, 'Modelo ainda não está pronto.')
     return {'status':'ok', 'engine':'faster-whisper', 'model':MODEL_NAME, 'preview_model':PREVIEW_MODEL_NAME, 'language':'pt-BR'}
 
