@@ -2,7 +2,8 @@
 
 O `vercel.json` da raiz declara o frontend, a API, o Piper, o Whisper e um Ollama
 privado. A publicação nativa usa a raiz do repositório. O projeto atual do site
-principal continua com Root Directory `Frontend` até a promoção validada.
+principal continua com Root Directory `Frontend` e encaminha a API para a produção
+de `segundochallenge-services`, sem chave Gemini no frontend.
 
 O índice bge-m3 completo é restaurado durante a construção da imagem da API a partir
 de um cache de 1.204 trechos oficiais (incluindo legislação). O build verifica o
@@ -38,6 +39,24 @@ na geração. O build do Ollama recusa uma atualização silenciosa desses pesos
 
 ## Validação real
 
+Para republicar as imagens já construídas sem baixar/recalcular os modelos:
+
+```sh
+python3 deploy/vercel/deploy_release.py --project segundochallenge-services --scope tcc-3
+```
+
+O helper usa o perfil com digests imutáveis em `release-services.json` somente
+durante o upload e restaura a configuração de build por código-fonte em `vercel.json`.
+As imagens fixadas contêm o código usado nesta publicação (incluindo o modo de
+memória reduzida do Whisper). **Não use esse perfil para publicar mudanças no
+backend/voz sem reconstruir as imagens e atualizar os digests.** O frontend continua
+sendo compilado a partir do código atual.
+
+O chat de produção usa o modelo rápido `gemini-3.5-flash-lite` e
+`LLM_MAX_TENTATIVAS=1`, mantendo o fallback entre modelos. A chave Gemini permanece
+como Secret nos ambientes Preview e Production. Consulte `docs/VERCEL.md` para
+resultados reais e variáveis de configuração.
+
 ```sh
 node deploy/verify-services.mjs https://dominio-real-dos-servicos --chat
 ```
@@ -56,8 +75,10 @@ segredo de automação em `VERCEL_AUTOMATION_BYPASS_SECRET`, sem versioná-lo.
   ou a opção de servidor com volumes em `compose.production.yml`.
 - Logs de arquivo locais são temporários; utilize os logs da plataforma para
   diagnóstico. Retenção/auditoria durável requer destino externo.
-- Memória, inicialização e tempo de transcrição precisam ser medidos nos containers
-  reais do plano disponível. Build concluído não comprova inferência funcional.
+- A transcrição inicial excedeu 2 GB na Vercel. As imagens agora usam
+  `STT_SINGLE_MODEL=1` e `STT_CPU_THREADS=2`, alternando os modelos sob lock. A qualidade
+  dos modelos foi preservada; a troca pode adicionar latência. A inferência em nuvem
+  após essa correção ainda precisa ser validada. Build/testes unitários não a comprovam.
 - Configurar a chave exige redeploy: a existência da variável não comprova que o
   Gemini aceitou a credencial ou que possui cota disponível.
 

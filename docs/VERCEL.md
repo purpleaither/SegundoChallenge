@@ -1,7 +1,45 @@
 # Preparação da publicação na Vercel
 
-Base: main 30748c7d. O frontend de produção ainda não foi substituído; a validação
-dos serviços está sendo feita em prévias separadas na Vercel.
+Base: main 30748c7d; código publicado na branch `deploy/vercel`.
+
+## Estado atual da IA em produção
+
+O chat está conectado ao Gemini em https://segundochallenge.vercel.app/.
+O frontend continua no projeto `segundochallenge`, Root Directory `Frontend`, com
+`BACKEND_URL`, `STT_URL` e `TTS_URL` apontando para
+`https://segundochallenge-services.vercel.app`. Os serviços Python estão no projeto
+`segundochallenge-services`; a chave fica somente nesse projeto, como Secret.
+
+Configuração operacional aplicada em Preview e Production dos serviços:
+
+```dotenv
+GEMINI_MODELO_RAPIDO=gemini-3.5-flash-lite
+GEMINI_FALLBACKS_RAPIDO=gemini-4-hydrogen
+GEMINI_MODELO_ANALITICO=gemini-3.5-flash-lite
+GEMINI_FALLBACKS_EQUILIBRADO=gemini-4-hydrogen
+GEMINI_FALLBACKS_ANALITICO=gemini-4-hydrogen
+LLM_TIMEOUT_RAPIDO=45
+LLM_TIMEOUT_EQUILIBRADO=60
+LLM_TIMEOUT_ANALITICO=75
+LLM_MAX_TENTATIVAS=1
+```
+
+O primeiro modelo rápido retornou 503 por alta demanda e as repetições consumiram
+o prazo HTTP de 110 segundos. O alternativo respondeu em aproximadamente 1 segundo.
+Com a configuração acima, a pergunta de teste sobre atualização do Cadastro Único
+retornou HTTP 200 em 24,88 segundos, `status: sucesso`, padrão `padrao` e 4 fontes.
+Também foi observada uma resposta real com fontes na interface do frontend ligado
+ao backend de produção. Perguntas/dados pessoais dessa conversa não foram salvos
+nesta documentação.
+
+Frontend promovido: `dpl_9jtMqBdK2YYefttoqoynT29Pwfbo`. Backend de produção:
+`dpl_5sWPHK3HVCTg7m3DWADCtW5Zqirk`. Após a promoção do domínio principal, o GET público
+`/api/assistant/status` retornou HTTP 200 com `configured: true`, modo `multiagent`
+e provedor `gemini`. O visual do app foi preservado.
+
+Validação local: 41 testes de frontend, build do Next.js no modo Services e 7 testes
+do STT aprovados. Isso não representa validação de produção de todas as modalidades;
+os testes finais de áudio foram adiados para priorizar a IA do chat.
 
 ## Frontend com serviços HTTPS externos
 
@@ -48,7 +86,7 @@ Referências oficiais consultadas:
 - https://vercel.com/docs/functions/runtimes/container
 - https://vercel.com/docs/functions/limitations
 
-## Diagnóstico do site existente (09/12/2026)
+## Diagnóstico inicial do site (09/12/2026, antes da correção)
 
 Em https://segundochallenge.vercel.app/ a interface respondeu HTTP 200. O POST em
 `/api/orientar` respondeu HTTP 404 com `DNS_HOSTNAME_RESOLVED_PRIVATE`. As rotas de
@@ -92,8 +130,9 @@ ou arquivos `.env*.local`.
 
 Foi criado o projeto `tcc-3/segundochallenge-services`, ID
 `prj_zHSlKFUqdhm16rbIcoTGRLF2mDJn`, no plano Hobby existente. Ele usa Services e
-Container Runtime: API, Piper, Whisper e Ollama privado por binding. O site principal
-não foi promovido durante esses testes. A proteção das prévias foi mantida.
+Container Runtime: API, Piper, Whisper e Ollama privado por binding. A proteção das
+prévias foi mantida. Depois da validação da IA, os serviços e o frontend principal
+foram promovidos para produção, conforme os identificadores acima.
 
 Validação já observada:
 
@@ -106,12 +145,46 @@ Validação já observada:
   recalcular os embeddings. O cache tem aproximadamente 5 MB e não contém dados
   de usuários. Mudanças no corpus/código RAG exigem regeneração validada.
 
-Ainda pendente: conclusão/teste de Whisper e Ollama na prévia completa, credencial
-Gemini, chamada real aos agentes, produção dos serviços e ligação com o frontend.
-A chave deve ser criada apenas no projeto de serviços e aplicada por novo deploy.
-Não considerar o chat funcionando com base apenas na rota de saúde.
+Ollama e RAG também foram consultados pela API real na Vercel, com retorno de
+contexto e benefícios. A primeira transcrição em nuvem excedeu a memória disponível
+(pico de 2.257 MB para 2.048 MB) e foi encerrada com SIGKILL. Foi publicada a opção
+de manter apenas um modelo Whisper residente, com 2 threads: `small` nas prévias e
+`large-v3-turbo` na revisão final. Os 7 testes do serviço passaram; a confirmação da
+inferência em nuvem após esse ajuste continua pendente, por prioridade do chat.
+
+As imagens validadas/construídas ficam fixadas nos Dockerfiles `*.release.Dockerfile`
+e no perfil `deploy/vercel/release-services.json`. O helper `deploy_release.py`
+publica esse perfil e restaura o `vercel.json` original. Esse caminho evitou reenviar
+pesos grandes após uma falha de conexão no upload ao registro da Vercel. Para mudar
+o código de backend/voz, reconstrua as imagens a partir do perfil padrão e atualize
+os digests; o perfil de release não incorpora alterações de código automaticamente.
 
 Limitação de produção: a cota SQLite e os logs locais não são duráveis entre
 instâncias da Vercel. Garantia global de cota/retenção requer armazenamento externo
 ou o servidor com volumes da alternativa Compose. Nenhuma alteração na interface
 foi feita para esconder falhas ou simular respostas.
+
+## Ajuste de latência do chat
+
+Os logs de produção registraram uma resposta de 105,7 segundos: o comunicador
+esperou 59,49 segundos pelo fallback gemini-3.1-flash-lite, após indisponibilidade
+dos modelos anteriores. Esse modelo foi retirado da cadeia de fallback na
+configuração operacional. A análise passa a preferir gemini-3.5-flash-lite;
+gemini-4-hydrogen permanece como alternativa. Os prazos aceitos pelo SDK são mantidos em
+45/60/75 segundos nas etapas rápida/equilibrada/analítica, com uma tentativa
+por modelo. Prazos menores foram rejeitados pelo Google em uma publicação de
+teste e não foram promovidos. Não há garantia de tempo total da resposta.
+
+O grafo mantém guardrail, extração de perfil, RAG com fontes oficiais, análise
+estruturada e comunicação. A troca do modelo analítico prioriza latência e pode
+alterar a qualidade das respostas; não remove as condições de elegibilidade nem
+a necessidade de confirmação humana. Respostas degradadas devem ser diferenciadas
+das execuções completas ao comparar tempos.
+
+Resultado dos testes de latência (09/12/2026): Cadastro Único, HTTP 200 em
+22,40 s, status sucesso_degradado por 503 nos dois modelos da análise; Tarifa
+Social de Energia, HTTP 200 em 38,43 s, status sucesso, 4 fontes. Os dois modos
+não devem ser comparados como equivalentes. O registro anterior de 105,7 s era
+um caso de indisponibilidade; essas amostras não estabelecem uma média ou SLA.
+O ajuste foi publicado no backend dpl_Frdsxzjpy2zcNPMmVudjmQhD3Jsr.
+A interface e seus endereços não mudaram.
