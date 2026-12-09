@@ -163,9 +163,11 @@ class ProvedorOllama:
     def _config(self, tier: str, timeout_tier: int) -> tuple[str, str, int, httpx.Timeout]:
         base_url = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/")
         modelo = _resolver_modelo_por_tier("OLLAMA_LLM_MODEL", tier, "qwen2.5:7b")
-        # Prompts com 4 fichas oficiais + parecer ultrapassam ~4k tokens e truncam o system prompt no default do Ollama.
+        # Prompts com fichas oficiais + parecer ultrapassam ~4k tokens no Ollama local,
+        # exigindo num_ctx >= 8192 e timeout mais generoso que o tier Gemini em CPU.
         num_ctx = _int_env("OLLAMA_NUM_CTX", 8192, minimo=2048)
-        timeout_total = _float_env("OLLAMA_LLM_TIMEOUT", float(timeout_tier), minimo=5.0)
+        timeout_padrao = max(float(timeout_tier), 45.0)
+        timeout_total = _float_env("OLLAMA_LLM_TIMEOUT", timeout_padrao, minimo=5.0)
         timeout_conexao = _float_env("OLLAMA_CONNECT_TIMEOUT", 3.0, minimo=0.5)
         return base_url, modelo, num_ctx, httpx.Timeout(timeout_total, connect=min(timeout_conexao, timeout_total))
 
