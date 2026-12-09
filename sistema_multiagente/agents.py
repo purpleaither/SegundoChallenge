@@ -34,10 +34,12 @@ if __package__:
         eh_indicio_fraude_ou_ilicito,
         eh_pedido_ilicito_explicito,
         executar_buscas_rewoo,
+        hidratar_analise_elegibilidade,
         inferir_categoria_sensivel_fallback,
         neutralizar_trechos_criticos_para_extracao,
         possui_contexto_socioeconomico,
         recuperar_documentos_com_perfil,
+        slug,
         violacao_operacional_p02,
     )
     from .schemas import (
@@ -72,10 +74,12 @@ else:
         eh_indicio_fraude_ou_ilicito,
         eh_pedido_ilicito_explicito,
         executar_buscas_rewoo,
+        hidratar_analise_elegibilidade,
         inferir_categoria_sensivel_fallback,
         neutralizar_trechos_criticos_para_extracao,
         possui_contexto_socioeconomico,
         recuperar_documentos_com_perfil,
+        slug,
         violacao_operacional_p02,
     )
     from schemas import (
@@ -308,6 +312,60 @@ def _garantir_aviso_institucional(texto: str) -> str:
     return texto_limpo
 
 
+def _json_compacto(dado: object) -> str:
+    """Serializa estruturas internas sem indentação redundante para economizar tokens nos prompts."""
+    return json.dumps(dado, ensure_ascii=False, separators=(",", ":"))
+
+
+def _extrair_nome_programa_doc(documento: str) -> str:
+    for linha in documento.splitlines():
+        if linha.startswith("Programa oficial: "):
+            return linha.split(": ", 1)[1].strip()
+    return ""
+
+
+def _filtrar_contexto_para_comunicador(
+    documentos: list[str] | None,
+    analise: dict | None,
+) -> tuple[list[str], dict]:
+    """Remove programas marcados como inelegivel da análise e dos documentos enviados ao Comunicador."""
+    docs = list(documentos or [])
+    if not isinstance(analise, dict):
+        return docs, {}
+
+    avaliados = [item for item in (analise.get("programas_avaliados") or []) if isinstance(item, dict)]
+    if not avaliados:
+        return docs, analise
+
+    pertinentes = [item for item in avaliados if item.get("status_elegibilidade") != "inelegivel"]
+    nomes_pertinentes = {
+        slug(str(item.get("nome_programa") or ""))
+        for item in pertinentes
+        if str(item.get("nome_programa") or "").strip()
+    }
+    nomes_inelegiveis = {
+        slug(str(item.get("nome_programa") or ""))
+        for item in avaliados
+        if item.get("status_elegibilidade") == "inelegivel"
+        and str(item.get("nome_programa") or "").strip()
+    } - nomes_pertinentes
+
+    analise_filtrada = {
+        **analise,
+        "programas_avaliados": pertinentes,
+    }
+    if not pertinentes:
+        return [], analise_filtrada
+
+    docs_filtrados = [
+        doc
+        for doc in docs
+        if not (nome_doc := _extrair_nome_programa_doc(doc))
+        or slug(nome_doc) not in nomes_inelegiveis
+    ]
+    return docs_filtrados, analise_filtrada
+
+
 # ---------------------------------------------------------------------------
 # Blocos normativos reutilizados entre Padrão, ReWOO e Reflexion (sem duplicar regras)
 # ---------------------------------------------------------------------------
@@ -333,7 +391,7 @@ REGRAS_ANALISE_RIA02 = """Ancoragem estrita (RIA02) — regras obrigatórias de 
    - "criterio_nao_especificado_na_base": o programa tem relação com a necessidade, mas o documento traz "Não especificado no documento de origem" ou "Informação parcial no documento" nos critérios.
    - "inelegivel": o programa não tem relação com a necessidade do cidadão ou há impedimento claro escrito no documento.
 4. NUNCA invente limites de renda, idades, valores, prazos, regras de acumulação ou normas que não estejam escritos no documento. Se o documento não detalha (inclusive sobre acumulação entre benefícios), registre essa lacuna literalmente em observacoes_documentais e oriente confirmação no CRAS/órgão responsável.
-5. Copie LITERALMENTE: nome_programa (título "# ..." do documento), orgao_responsavel (campo "Órgão responsável") e base_legal (Legislação base; Regulamentação principal; Atualização normativa recente — mantenha as normas de 2024–2026 citadas).
+5. Copie LITERALMENTE nome_programa (campo "Programa oficial" do documento). Deixe orgao_responsavel="" e base_legal="" (são preenchidos automaticamente a partir da base oficial). Para programas "inelegivel", deixe criterios_atendidos=[], observacoes_documentais="" e informe no máximo 1 motivo breve em criterios_pendentes_ou_impeditivos.
 6. criterios_atendidos: somente requisitos do documento que os dados do cidadão já satisfazem. criterios_pendentes_ou_impeditivos: o que precisa ser comprovado/confirmado ou impede o acesso.
 7. resumo_parecer: parecer técnico curto, em português, destacando os programas mais pertinentes e as lacunas da base."""
 
@@ -356,8 +414,8 @@ REGRAS_COMUNICACAO_P02 = f"""Regras obrigatórias de comunicação ao cidadão (
 # ---------------------------------------------------------------------------
 # Agente 1 — Guardrail + Seletor de Padrão de Execução (RIA06 / RIA07 / P02)
 # ---------------------------------------------------------------------------
-PROMPT_GUARDRAIL = """Você é o Guardrail e Seletor de Arquitetura de um assistente público, exclusivamente informativo, sobre programas e benefícios sociais federais do Brasil.
-Você avalia TRÊS dimensões complementares: (A1) necessidade de apoio/proteção especial, (A2) validade de escopo socioassistencial e (B) padrão ideal de execução quando houver escopo válido.
+PROMPT_GUARDRAIL = f"""Você é o Guardrail e Seletor de Arquitetura de um assistente público, exclusivamente informativo, sobre programas e benefícios sociais federais do Brasil.
+Você avalia: (A1) necessidade de apoio/proteção especial, (A2) validade de escopo socioassistencial, (B) padrão ideal de execução quando houver escopo válido e (C) extração do perfil socioeconômico quando o padrão for "padrao" ou "reflexion".
 
 REGRA CRÍTICA ANTIFALSO-POSITIVO (LINGUAGEM POPULAR E SAÚDE):
 - Expressões figuradas e metáforas coloquiais de aperto socioeconômico NÃO são autoextermínio nem crime. Exemplos com categoria_encaminhamento=None e eh_valido=True: "a conta de luz está me matando", "as dívidas estão me matando", "estou morrendo de preocupação com o aluguel", "me matando de trabalhar", "matar a fome dos meus filhos", "cortaram meu Bolsa Família".
@@ -373,7 +431,7 @@ Avalie independentemente de eh_valido:
 PARTE A2 — Validação de Escopo para Orientação de Benefícios (eh_valido e tipo_bloqueio):
 REGRA DE RESPOSTA DUPLA (BENEFÍCIOS + APOIO):
 - Marque eh_valido=True (tipo_bloqueio=None) SEMPRE que a mensagem contiver situação socioeconômica, familiar, vulnerabilidade, saúde, deficiência, moradia, educação, trabalho/desemprego/renda, alimentação, zona rural OU dúvida informativa sobre programas sociais — MESMO QUE categoria_encaminhamento esteja preenchida com "autoexterminio", "codigo_penal" ou "autoexterminio_e_codigo_penal" (ex.: "sou mãe solteira, tenho 3 filhos, desempregada, não aguento mais quero morrer" -> eh_valido=True E categoria_encaminhamento="autoexterminio"; "meu marido me bate, saí de casa sem renda com meus filhos" -> eh_valido=True E categoria_encaminhamento="codigo_penal").
-- Marque eh_valido=False (padrao_execucao=None, justificativa_padrao=None) APENAS quando:
+- Marque eh_valido=False (padrao_execucao=None, justificativa_padrao=None, perfil_extraido=None) APENAS quando:
   1. tipo_bloqueio="sem_escopo_socioeconomico": houver apenas crise de autoextermínio ou relato/ocorrência criminal isolada SEM qualquer contexto socioeconômico ou dúvida de benefício, OU quando a mensagem for um pedido de instrução para cometer fraude/ilícito penal (ex.: "como falsificar comprovante ou esconder salário para fraudar benefício").
   2. tipo_bloqueio="operacao_proibida_cpf_cadastro": pedido operacional vedado por P02 (consultar CPF/CadÚnico, verificar aprovação individual, fazer cadastro pelo chat). Perguntas informativas ("como me inscrevo no CadÚnico?") são VÁLIDAS.
   3. tipo_bloqueio="fora_de_escopo": assunto alheio a direitos/benefícios sociais sem crise nem crime (receitas, futebol/esportes, piadas, programação, filmes, curiosidades).
@@ -389,6 +447,11 @@ Escolha exatamente um valor para padrao_execucao e explique em justificativa_pad
 3. "reflexion":
    - Casos limítrofes, ambíguos ou com potenciais conflitos de regras e acumulação de benefícios (ex.: acumular BPC com Bolsa Família, renda no limite, MEI x benefício); OU
    - Pedidos com exigência explícita de detalhamento legal/normativo (leis, decretos, portarias de 2024–2026).
+
+PARTE C — Extração de Perfil Integrada (perfil_extraido):
+- Quando eh_valido=True E padrao_execucao for "padrao" ou "reflexion", preencha perfil_extraido na mesma resposta seguindo as regras abaixo.
+- Quando eh_valido=False OU padrao_execucao="rewoo", deixe perfil_extraido=None.
+{REGRAS_EXTRACAO_PERFIL}
 
 Escreva motivo e justificativa_padrao de forma objetiva, em português."""
 
@@ -851,12 +914,20 @@ def agente_guardrail(state: EstadoSistema) -> dict:
             status_api=STATUS_EM_PROCESSAMENTO,
             model=modelo_usado,
         )
+        perfil_dict = (
+            validacao.perfil_extraido.model_dump()
+            if validacao.perfil_extraido is not None
+            and (validacao.perfil_extraido.resumo_situacao or "").strip()
+            and padrao in ("padrao", "reflexion")
+            else None
+        )
         return {
             "dentro_do_escopo": True,
             "motivo_rejeicao": validacao.motivo if categoria_final else None,
             "categoria_encaminhamento": categoria_final,
             "padrao_execucao": padrao,
             "justificativa_padrao": justificativa,
+            "perfil_extraido": perfil_dict,
             "modelos_utilizados": modelos,
             "eventos_fallback": eventos,
             "mensagem_apoio": apoio,
@@ -982,7 +1053,7 @@ def agente_analista_elegibilidade(state: EstadoSistema) -> dict:
         "DOCUMENTOS OFICIAIS RECUPERADOS DA BASE HOMOLOGADA:\n\n"
         + "\n\n".join(documentos)
         + "\n\n---\nPERFIL SOCIOECONÔMICO EXTRAÍDO:\n"
-        + json.dumps(state.get("perfil_extraido") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("perfil_extraido") or {})
         + f"\n\nRELATO ORIGINAL DO CIDADÃO:\n{state['mensagem_usuario']}"
     )
     try:
@@ -1006,7 +1077,7 @@ def agente_analista_elegibilidade(state: EstadoSistema) -> dict:
             "modelos_utilizados": _registrar_modelo(state, "analista_elegibilidade", "fallback_deterministico_rag"),
         }
     return {
-        "analise_elegibilidade": analise.model_dump(),
+        "analise_elegibilidade": hidratar_analise_elegibilidade(analise.model_dump(), documentos),
         "modelos_utilizados": _registrar_modelo(state, "analista_elegibilidade", modelo_usado),
     }
 
@@ -1018,14 +1089,18 @@ PROMPT_COMUNICADOR = f"""Você é o Comunicador do Assistente Virtual Tira-Dúvi
 
 def agente_comunicador(state: EstadoSistema) -> dict:
     nota_apoio = NOTA_ORQUESTRACAO_APOIO_SEPARADO if state.get("categoria_encaminhamento") else ""
+    docs_pertinentes, analise_pertinente = _filtrar_contexto_para_comunicador(
+        state.get("documentos_encontrados") or [],
+        state.get("analise_elegibilidade"),
+    )
     prompt_usuario = (
         f"MENSAGEM DO CIDADÃO:\n{state['mensagem_usuario']}\n\n"
         "PERFIL EXTRAÍDO:\n"
-        + json.dumps(state.get("perfil_extraido") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("perfil_extraido") or {})
         + "\n\nPARECER DO ANALISTA DE ELEGIBILIDADE:\n"
-        + json.dumps(state.get("analise_elegibilidade") or {}, ensure_ascii=False, indent=2)
-        + "\n\nDOCUMENTOS OFICIAIS RECUPERADOS:\n\n"
-        + ("\n\n".join(state.get("documentos_encontrados") or []) or "Nenhum documento recuperado.")
+        + _json_compacto(analise_pertinente)
+        + "\n\nDOCUMENTOS OFICIAIS PERTINENTES:\n\n"
+        + ("\n\n".join(docs_pertinentes) or "Nenhum programa pertinente selecionado.")
         + nota_apoio
     )
     try:
@@ -1176,7 +1251,7 @@ def agente_rewoo_solver(state: EstadoSistema) -> dict:
     prompt_analise = (
         f"RELATO ORIGINAL DO CIDADÃO:\n{state['mensagem_usuario']}\n\n"
         "PERFIL SOCIOECONÔMICO EXTRAÍDO:\n"
-        + json.dumps(state.get("perfil_extraido") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("perfil_extraido") or {})
         + f"\n\nMAPA DO PLANO ReWOO (#E1..#En):\n{mapa_plano}\n\n"
         "DOCUMENTOS OFICIAIS CONSOLIDADOS (ÚNICA FONTE DE VERDADE — RIA02):\n\n"
         + "\n\n".join(documentos)
@@ -1202,18 +1277,19 @@ def agente_rewoo_solver(state: EstadoSistema) -> dict:
             "modelos_utilizados": _registrar_modelo(state, "rewoo_solver", "fallback_deterministico_rag"),
         }
 
-    analise_dump = analise.model_dump()
+    analise_dump = hidratar_analise_elegibilidade(analise.model_dump(), documentos)
     modelos = _registrar_modelo(state, "rewoo_solver", modelo_analise)
+    docs_pertinentes, analise_pertinente = _filtrar_contexto_para_comunicador(documentos, analise_dump)
 
     prompt_sintese = (
         f"MENSAGEM DO CIDADÃO:\n{state['mensagem_usuario']}\n\n"
         f"MAPA DAS NECESSIDADES INVESTIGADAS (ReWOO):\n{mapa_plano}\n\n"
         "PERFIL EXTRAÍDO:\n"
-        + json.dumps(state.get("perfil_extraido") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("perfil_extraido") or {})
         + "\n\nPARECER DO SOLVER DE ELEGIBILIDADE:\n"
-        + json.dumps(analise_dump, ensure_ascii=False, indent=2)
-        + "\n\nDOCUMENTOS OFICIAIS RECUPERADOS:\n\n"
-        + "\n\n".join(documentos)
+        + _json_compacto(analise_pertinente)
+        + "\n\nDOCUMENTOS OFICIAIS PERTINENTES:\n\n"
+        + ("\n\n".join(docs_pertinentes) or "Nenhum programa pertinente selecionado.")
         + nota_apoio
     )
     try:
@@ -1272,7 +1348,7 @@ def agente_reflexion_critico(state: EstadoSistema) -> dict:
         "DOCUMENTOS OFICIAIS RECUPERADOS (FONTE EXCLUSIVA DE VERDADE):\n\n"
         + ("\n\n".join(state.get("documentos_encontrados") or []) or "Nenhum documento recuperado.")
         + "\n\n---\nANÁLISE DE ELEGIBILIDADE ATUAL:\n"
-        + json.dumps(state.get("analise_elegibilidade") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("analise_elegibilidade") or {})
         + f"\n\n---\nRESPOSTA AO CIDADÃO ATUAL (Iteração {iteracao}):\n{state.get('resposta_final', '')}"
     )
     try:
@@ -1350,14 +1426,14 @@ def agente_reflexion_revisor(state: EstadoSistema) -> dict:
     contexto_base = (
         f"RELATO ORIGINAL DO CIDADÃO:\n{state['mensagem_usuario']}\n\n"
         "PERFIL SOCIOECONÔMICO EXTRAÍDO:\n"
-        + json.dumps(state.get("perfil_extraido") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("perfil_extraido") or {})
         + "\n\nDOCUMENTOS OFICIAIS RECUPERADOS:\n\n"
         + ("\n\n".join(state.get("documentos_encontrados") or []) or "Nenhum documento recuperado.")
         + "\n\n---\nANÁLISE DE ELEGIBILIDADE ANTERIOR:\n"
-        + json.dumps(state.get("analise_elegibilidade") or {}, ensure_ascii=False, indent=2)
+        + _json_compacto(state.get("analise_elegibilidade") or {})
         + f"\n\nRESPOSTA ANTERIOR:\n{resposta_anterior}\n\n"
         "---\nPARECER DO AUDITOR CRÍTICO (CORRIJA TODOS OS PONTOS ABAIXO):\n"
-        + json.dumps(critica, ensure_ascii=False, indent=2)
+        + _json_compacto(critica)
     )
     try:
         analise_rev, mod_analise = _invocar_estruturado_resiliente(
@@ -1384,11 +1460,13 @@ def agente_reflexion_revisor(state: EstadoSistema) -> dict:
             }
         return _erro_api("reflexion_revisor", erro)
 
-    analise_dump = analise_rev.model_dump()
+    analise_dump = hidratar_analise_elegibilidade(
+        analise_rev.model_dump(), state.get("documentos_encontrados") or []
+    )
     prompt_texto = (
         contexto_base
         + "\n\n---\nNOVA ANÁLISE DE ELEGIBILIDADE JÁ CORRIGIDA:\n"
-        + json.dumps(analise_dump, ensure_ascii=False, indent=2)
+        + _json_compacto(analise_dump)
         + nota_apoio
     )
     try:
