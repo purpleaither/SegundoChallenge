@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 (async () => {
   await fs.mkdir('recording', { recursive: true });
   const browser = await chromium.launch();
-  const viewport = { width: 390, height: 844 };
+  const viewport = { width: 430, height: 932 };
   const context = await browser.newContext({ viewport, isMobile: true, hasTouch: true,
     deviceScaleFactor: 1, recordVideo: { dir: 'recording', size: viewport } });
   const page = await context.newPage();
