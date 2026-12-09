@@ -1,0 +1,41 @@
+name: Gravar demonstração do chatbot
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [deploy/vercel]
+    paths:
+      - .github/workflows/record-chatbot.yml
+      - scripts/demo/record-chatbot.cjs
+
+permissions:
+  contents: read
+
+jobs:
+  gravar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Instalar navegador para gravação
+        run: |
+          mkdir -p /tmp/chatbot-recorder
+          cd /tmp/chatbot-recorder
+          npm init -y
+          npm install --save-exact playwright@1.56.1
+          npx playwright install --with-deps chromium
+      - name: Gravar interação real no site publicado
+        env:
+          NODE_PATH: /tmp/chatbot-recorder/node_modules
+        run: node scripts/demo/record-chatbot.cjs
+      - name: Disponibilizar vídeo e resultado
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gravacao-chatbot
+          path: recording/
+          if-no-files-found: warn
+          retention-days: 14
