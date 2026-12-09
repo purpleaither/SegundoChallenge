@@ -80,7 +80,7 @@ class Benefit(BaseModel):
 
 
 class AssistantRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=1000)
+    question: str = Field(min_length=1, max_length=2000)
 
 
 class AssistantResponse(BaseModel):
@@ -113,12 +113,12 @@ class MultiagentResponse(AssistantResponse):
 
 class ConversationMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=1000)
+    content: str = Field(min_length=1, max_length=2000)
 
 
 class ChatRequest(BaseModel):
     conversation_id: UUID
-    question: str = Field(min_length=1, max_length=1000)
+    question: str = Field(min_length=1, max_length=2000)
     input_mode: Literal["text", "voice"] = "text"
     history: list[ConversationMessage] = Field(default_factory=list, max_length=12)
     audio_reservation_id: UUID | None = None

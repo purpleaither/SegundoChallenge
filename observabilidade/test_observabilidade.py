@@ -193,7 +193,7 @@ class HttpAndPipelineObservabilityTests(unittest.TestCase):
         self.assertNotIn("MDS", json.dumps(access[0]))
 
         # 3. ValidationError (422) não vaza texto/CPF do cidadão em nenhum arquivo de log
-        relato_proibido = "CPF 123.456.789-00 relato-ultra-confidencial-cidadao " + ("x" * 1050)
+        relato_proibido = "CPF 123.456.789-00 relato-ultra-confidencial-cidadao " + ("x" * 2050)
         resp_422 = self.client.post("/api/orientar", json={"question": relato_proibido})
         self.assertEqual(resp_422.status_code, 422)
         erros = _read_jsonl(self.log_dir / "error.jsonl")
@@ -743,6 +743,32 @@ class MetricsAggregatorAndReportTests(unittest.TestCase):
             self.assertIn("analista_elegibilidade", html)
             self.assertIn("0.70 - 0.85", html)
             self.assertNotIn("<script src=", html)
+
+    def test_allowlist_performance_permite_novas_metricas_rag_sem_pii(self) -> None:
+        filtrado = filtrar_registro_por_allowlist(
+            "performance",
+            {
+                "timestamp": "2026-12-09T15:00:00.000Z",
+                "level": "INFO",
+                "channel": "performance",
+                "event": "rag_retrieval",
+                "service": "guia-backend",
+                "source": "http",
+                "request_id": "req12345678",
+                "component": "sistema_multiagente.rag",
+                "engine": "chromadb_local_fallback",
+                "dataset_version": "programas-sociais-legislacao-v4",
+                "facets_count": 6,
+                "query_truncated_local": True,
+                "filtered_false_positives_count": 1,
+                "mensagem_usuario": "Meu nome é Maria, ganho R$ 700 e minha filha Sofia tem TEA",
+            },
+        )
+        self.assertEqual(filtrado["facets_count"], 6)
+        self.assertTrue(filtrado["query_truncated_local"])
+        self.assertEqual(filtrado["filtered_false_positives_count"], 1)
+        self.assertEqual(filtrado["dataset_version"], "programas-sociais-legislacao-v4")
+        self.assertNotIn("mensagem_usuario", filtrado)
 
 
 if __name__ == "__main__":

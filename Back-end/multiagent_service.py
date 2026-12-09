@@ -215,8 +215,14 @@ def response_from_state(state: dict, benefits: list) -> dict:
             seen.add(benefit.id); matches.append(benefit)
     # The graph's final message includes any support message: use it once for speech.
     spoken = final or '\n\n'.join(part for part in [answer, support] if part)
+    notice = (
+        'Atendimento em modo simplificado por indisponibilidade temporária da análise completa. '
+        'Confirme as regras e outros possíveis direitos no CRAS ou no órgão responsável.'
+        if status in {'sucesso_degradado', 'sucesso_degradado_com_encaminhamento_ajuda'}
+        else ''
+    )
     return {
         'answer': answer, 'support_message': support, 'speech_text': spoken,
-        'benefits': matches, 'sources': sources, 'notice': '', 'status': status,
+        'benefits': matches, 'sources': sources, 'notice': notice, 'status': status,
         'execution_pattern': state.get('padrao_execucao'),
     }
