@@ -5,3 +5,10 @@ chroma_db/
 resultados/*.txt
 Dockerfile
 .dockerignore
+.venv-tts/
+.venv-stt/
+voices/
+models-stt/
+.env
+.env.*
+.vercel/

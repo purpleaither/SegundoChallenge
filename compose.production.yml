@@ -1,0 +1,91 @@
+# Backend de produção; o frontend continua na Vercel.
+# docker compose --env-file .env.production.local -f compose.production.yml up -d --build
+name: guia-social
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  gateway:
+    image: caddy:2
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?Defina o domínio público do backend}
+      ACME_EMAIL: ${ACME_EMAIL:?Defina o email para os certificados HTTPS}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+    logging: *logging
+
+  ollama:
+    image: ollama/ollama:0.32.0
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    logging: *logging
+
+  ollama-pull:
+    image: ollama/ollama:0.32.0
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["ollama", "pull", "bge-m3"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+    logging: *logging
+
+  backend:
+    build:
+      context: .
+      dockerfile: Back-end/Dockerfile
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      CORS_ORIGINS: https://segundochallenge.vercel.app
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      LOG_LEVEL: INFO
+      LOG_CLIENT_IP_MODE: omit
+    volumes:
+      - chroma:/app/index
+      - backend-data:/app/data
+      - backend-logs:/app/logs
+    depends_on:
+      ollama-pull:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    logging: *logging
+
+  tts:
+    build:
+      context: ./rag
+      dockerfile: TTS.Dockerfile
+    restart: unless-stopped
+    logging: *logging
+
+  stt:
+    build:
+      context: ./rag
+      dockerfile: STT.Dockerfile
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  caddy-data:
+  caddy-config:
+  ollama:
+  chroma:
+  backend-data:
+  backend-logs:

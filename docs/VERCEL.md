@@ -4,6 +4,10 @@ Base: main 30748c7d. Esta preparação ainda não representa um deploy publicado
 
 ## Frontend com serviços HTTPS externos
 
+A configuração executável do servidor está em `compose.production.yml`, com guia
+em [deploy/README.md](../deploy/README.md). Ela conserva os motores atuais e utiliza
+um único domínio HTTPS para os três destinos do frontend.
+
 No projeto da Vercel:
 
 - Framework: Next.js.
@@ -61,11 +65,23 @@ outro projeto. Inspeção confirmada em 09/12/2026:
 - Root Directory: `Frontend`; framework Next.js; Node.js 26.x.
 - Nenhuma variável de ambiente cadastrada no projeto.
 
-O responsável informou que já existe backend hospedado. O próximo passo depende
-dos endereços HTTPS reais de backend, Piper e Whisper; validar as rotas nesses
-endereços antes de configurar as variáveis e criar o preview. Não substituir os
-serviços por respostas simuladas. Nenhum deploy novo foi publicado, serviço pago
-contratado ou configuração de produção alterada nesta inspeção.
+Os endereços fornecidos posteriormente eram `127.0.0.1`, portanto não identificam
+uma hospedagem acessível pela Vercel. Foi preparada a publicação via Compose com
+gateway HTTPS e volumes persistentes. É necessário definir uma máquina pública e
+um domínio, iniciar os serviços e validar suas rotas antes de configurar as variáveis
+e criar o preview. Não substituir os serviços por respostas simuladas. Nenhum deploy
+novo foi publicado, serviço pago contratado ou configuração de produção alterada.
 
 O login da CLI e os metadados locais ficam fora do Git. Nunca versionar `.vercel/`
 ou arquivos `.env*.local`.
+
+## Verificações da configuração do servidor
+
+- `docker compose -f compose.production.yml config --quiet`: aprovado com domínio
+  e email de exemplo, sem iniciar os serviços.
+- Caddy oficial: configuração adaptada e validada com sucesso.
+- Gateway executado localmente com upstreams simulados: seis rotas de API/voz
+  preservaram o caminho e selecionaram o serviço esperado; `/docs`, `/openapi.json`
+  e `/` retornaram 404.
+- Docker Engine não estava em execução neste ambiente. O conjunto completo, a
+  inferência real e o certificado público ainda não foram validados em produção.

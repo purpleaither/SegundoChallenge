@@ -1,0 +1,33 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$API_DOMAIN} {
+	header {
+		X-Content-Type-Options nosniff
+		Cache-Control "no-store"
+	}
+
+	# Mantém as rotas originais esperadas pelo Piper e pelo Whisper.
+	@stt path /api/stt /api/stt/*
+	handle @stt {
+		request_body {
+			max_size 8MiB
+		}
+		reverse_proxy stt:8002
+	}
+
+	@tts path /api/tts /api/tts/*
+	handle @tts {
+		reverse_proxy tts:8001
+	}
+
+	handle /api/* {
+		reverse_proxy backend:8000
+	}
+
+	# Não publica o Ollama, o OpenAPI nem a documentação interna.
+	handle {
+		respond "Not found" 404
+	}
+}
