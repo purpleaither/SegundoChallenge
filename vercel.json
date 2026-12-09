@@ -1,0 +1,52 @@
+{
+  "services": {
+    "backend": {
+      "root": ".",
+      "runtime": "container",
+      "entrypoint": "deploy/vercel/Backend.Dockerfile",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "ollama",
+          "format": "url",
+          "env": "OLLAMA_URL"
+        }
+      ]
+    },
+    "tts": {
+      "root": "rag",
+      "runtime": "container",
+      "entrypoint": "TTS.Dockerfile"
+    },
+    "stt": {
+      "root": "rag",
+      "runtime": "container",
+      "entrypoint": "STT.Dockerfile"
+    },
+    "ollama": {
+      "root": "deploy/vercel/ollama",
+      "runtime": "container",
+      "entrypoint": "Dockerfile"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/stt(.*)",
+      "destination": {
+        "service": "stt"
+      }
+    },
+    {
+      "source": "/api/tts(.*)",
+      "destination": {
+        "service": "tts"
+      }
+    },
+    {
+      "source": "/api/(.*)",
+      "destination": {
+        "service": "backend"
+      }
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 # Preparação da publicação na Vercel
 
-Base: main 30748c7d. Esta preparação ainda não representa um deploy publicado.
+Base: main 30748c7d. O frontend de produção ainda não foi substituído; a validação
+dos serviços está sendo feita em prévias separadas na Vercel.
 
 ## Frontend com serviços HTTPS externos
 
@@ -29,8 +30,9 @@ A documentação atual oferece Services e Container Runtime em beta; não assumi
 Docker Compose roda diretamente na Vercel. É necessário configurar cada serviço,
 rotas, portas, modelos, persistência do índice/cota e limites de memória/concurrency.
 Ollama, os pesos do Whisper e o estado local do ChromaDB exigem verificação específica.
-A arquitetura definitiva será escolhida após inspecionar o projeto/plano existente.
-Nenhuma contratação de serviço pago ou mudança de provedor foi feita nesta preparação.
+A implementação nativa está em [deploy/vercel/README.md](../deploy/vercel/README.md)
+e no `vercel.json` da raiz. O projeto de serviços separado usa essa configuração;
+o frontend conserva a pasta `Frontend`. Não houve contratação ou troca de plano.
 
 ## Validação antes de considerar concluído
 
@@ -70,7 +72,7 @@ uma hospedagem acessível pela Vercel. Foi preparada a publicação via Compose 
 gateway HTTPS e volumes persistentes. É necessário definir uma máquina pública e
 um domínio, iniciar os serviços e validar suas rotas antes de configurar as variáveis
 e criar o preview. Não substituir os serviços por respostas simuladas. Nenhum deploy
-novo foi publicado, serviço pago contratado ou configuração de produção alterada.
+novo havia sido publicado nessa etapa inicial, nem serviço pago contratado.
 
 O login da CLI e os metadados locais ficam fora do Git. Nunca versionar `.vercel/`
 ou arquivos `.env*.local`.
@@ -85,3 +87,31 @@ ou arquivos `.env*.local`.
   e `/` retornaram 404.
 - Docker Engine não estava em execução neste ambiente. O conjunto completo, a
   inferência real e o certificado público ainda não foram validados em produção.
+
+## Publicação nativa na Vercel (09/12/2026)
+
+Foi criado o projeto `tcc-3/segundochallenge-services`, ID
+`prj_zHSlKFUqdhm16rbIcoTGRLF2mDJn`, no plano Hobby existente. Ele usa Services e
+Container Runtime: API, Piper, Whisper e Ollama privado por binding. O site principal
+não foi promovido durante esses testes. A proteção das prévias foi mantida.
+
+Validação já observada:
+
+- Piper na prévia `segundochallenge-services-2xrfhj9k5-tcc-3.vercel.app`: health
+  respondeu `status: ok`, motor `piper`, voz `pt_BR-faber-medium`.
+- POST real de síntese retornou WAV de 107.564 bytes, 22.050 Hz e 2,44 segundos.
+- Cache oficial de 1.204 trechos conferido contra todos os textos da base atual e
+  pesos bge-m3 fixados; restauração local e busca real com Ollama aprovadas.
+- O build da API na Vercel também confirmou a restauração dos 1.204 trechos, sem
+  recalcular os embeddings. O cache tem aproximadamente 5 MB e não contém dados
+  de usuários. Mudanças no corpus/código RAG exigem regeneração validada.
+
+Ainda pendente: conclusão/teste de Whisper e Ollama na prévia completa, credencial
+Gemini, chamada real aos agentes, produção dos serviços e ligação com o frontend.
+A chave deve ser criada apenas no projeto de serviços e aplicada por novo deploy.
+Não considerar o chat funcionando com base apenas na rota de saúde.
+
+Limitação de produção: a cota SQLite e os logs locais não são duráveis entre
+instâncias da Vercel. Garantia global de cota/retenção requer armazenamento externo
+ou o servidor com volumes da alternativa Compose. Nenhuma alteração na interface
+foi feita para esconder falhas ou simular respostas.
