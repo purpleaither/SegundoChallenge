@@ -1,0 +1,49 @@
+name: Revalidar candidato de voz
+on:
+  push:
+    branches: [validar-ditado-inicial-20261212]
+    paths:
+      - .github/workflows/revalidar-candidato-voz.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: segundochallenge-services-production
+  cancel-in-progress: false
+jobs:
+  revalidar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_SCOPE: tcc-3
+      VERCEL_TELEMETRY_DISABLED: '1'
+      CANDIDATE_URL: https://segundochallenge-services-dlzm0vpzy-tcc-3.vercel.app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Instalar CLI
+        run: |
+          test -n "$VERCEL_TOKEN"
+          npm install -g vercel@68.9.0
+          vercel link --project segundochallenge-services --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes
+          node -e 'const p=require("./.vercel/project.json"); if(p.projectId!=="prj_zHSlKFUqdhm16rbIcoTGRLF2mDJn")throw Error("Projeto incorreto.")'
+      - name: Confirmar situação do chat na produção atual
+        continue-on-error: true
+        run: python3 deploy/vercel/verify_voice_candidate.py https://segundochallenge-services.vercel.app --chat-only
+      - name: Validar candidato existente sem reconstruir
+        run: python3 deploy/vercel/verify_voice_candidate.py "$CANDIDATE_URL" --protected
+      - name: Promover candidato somente após aprovação
+        run: vercel promote "$CANDIDATE_URL" --yes --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN"
+      - name: Validar áudio nos dois domínios públicos
+        run: |
+          python3 deploy/vercel/verify_voice_candidate.py https://segundochallenge-services.vercel.app --voice-only
+          python3 deploy/vercel/verify_voice_candidate.py https://segundochallenge.vercel.app --voice-only
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidencias-revalidacao-voz
+          path: evidencias-publicacao-voz/
+          if-no-files-found: warn
