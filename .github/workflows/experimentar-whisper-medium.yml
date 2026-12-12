@@ -1,37 +1,25 @@
-name: Comparar Whisper Small e Medium sem publicar
+name: Publicar Whisper Medium com validação e rollback
 on:
   push:
-    branches: [experimento-whisper-medium]
+    branches: [publicar-whisper-medium-20261212]
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
-  group: whisper-medium-experimental
-  cancel-in-progress: true
+  group: segundochallenge-services-production
+  cancel-in-progress: false
 jobs:
-  corpus:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y ffmpeg espeak-ng
-          python scripts/demo/prepare-whisper-corpus.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: whisper-corpus
-          path: whisper-corpus/
-  inferencia:
-    needs: corpus
+  publicar:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        model: [small, medium]
     env:
-      MODEL: ${{ matrix.model }}
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_SCOPE: tcc-3
+      VERCEL_TELEMETRY_DISABLED: '1'
+      STT_PROJECT: segundochallenge-stt-live
+      WHISPER_BENCHMARK_URL: https://segundochallenge-stt-live.vercel.app
+      DITADO_ORIGIN: https://segundochallenge.vercel.app/
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -41,74 +29,100 @@ jobs:
         with:
           name: whisper-corpus
           path: whisper-corpus/
-      - name: Construir modelo e verificar código
-        run: |
-          mkdir -p evidencia
-          python -m py_compile rag/stt_service.py scripts/demo/benchmark-whisper-medium.py scripts/demo/compare-whisper-medium.py
-          node --check scripts/demo/test-ditado-medium.cjs
-          docker build --build-arg WHISPER_MODEL="$MODEL" -t whisper-test:"$MODEL" -f rag/STT.vercel.Dockerfile rag
-          docker run --rm --entrypoint python -v "$PWD/rag/test_stt_service.py:/app/test_stt_service.py:ro" whisper-test:"$MODEL" -m unittest test_stt_service || {
-            docker run --rm --user root --entrypoint sh -v "$PWD/rag/test_stt_service.py:/app/test_stt_service.py:ro" whisper-test:"$MODEL" -c 'pip install httpx && python -m unittest test_stt_service'
-          }
-      - name: Iniciar serviço com limites e configuração comparável
-        run: |
-          fast=0
-          if [[ "$MODEL" == small ]]; then fast=1; fi
-          docker run -d --name whisper-experiment --memory=2g --memory-swap=2g --cpus=2 -p 127.0.0.1:8002:8002 -e STT_FAST_PREVIEW="$fast" whisper-test:"$MODEL"
-      - name: Medir WER e latência em inferência real
-        run: python scripts/demo/benchmark-whisper-medium.py "$MODEL" evidencia/benchmark.json
-      - name: Verificar ditado no frontend real com microfone sintético
-        if: success()
+          run-id: 49020044092
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Preparar e medir referência Small
         shell: bash
         run: |
-          npm ci --prefix Frontend
-          STT_URL=http://127.0.0.1:8002 npm run --prefix Frontend build
+          set -euo pipefail
+          test -n "$VERCEL_TOKEN"
+          mkdir -p evidencias-medium
+          python -m py_compile scripts/demo/benchmark-whisper-medium.py
+          node --check scripts/demo/test-ditado-medium.cjs
+          test "$(jq length whisper-corpus/manifest.json)" = 9
+          cp whisper-corpus/microfone.wav /tmp/ditado-microfone.wav
+          npm install -g vercel@68.9.0
+          python scripts/demo/benchmark-whisper-medium.py small evidencias-medium/small.json
+      - name: Construir candidato sem trocar domínio
+        id: candidato
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/stt-medium"
+          mkdir -p "$dir/rag"
+          cp rag/STT.vercel.Dockerfile rag/stt_service.py rag/requirements-stt.txt "$dir/rag/"
+          printf '%s\n' '{"services":{"stt":{"root":"rag","runtime":"container","entrypoint":"STT.vercel.Dockerfile"}},"rewrites":[{"source":"/api/stt(.*)","destination":{"service":"stt"}}]}' > "$dir/vercel.json"
+          cd "$dir"
+          vercel link --project "$STT_PROJECT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes
+          project=$(node -p 'require("./.vercel/project.json").projectId')
+          team=$(node -p 'require("./.vercel/project.json").orgId')
+          old=$(curl -fsS -H "Authorization: Bearer $VERCEL_TOKEN" "https://api.vercel.com/v9/projects/$project?teamId=$team" | jq -er 'select(.name=="segundochallenge-stt-live") | .targets.production.id')
+          [[ "$old" =~ ^dpl_[a-zA-Z0-9]+$ ]]
+          url=$(vercel deploy --prod --skip-domain --project "$STT_PROJECT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes --env STT_MODEL=medium --env STT_PREVIEW_MODEL=medium --env STT_SINGLE_MODEL=1 --env STT_CPU_THREADS=2 --env STT_FAST_PREVIEW=0)
+          [[ "$url" =~ ^https://[a-zA-Z0-9.-]+\.vercel\.app$ ]]
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "previous=$old" >> "$GITHUB_OUTPUT"
+      - name: Preparar navegador
+        run: |
           npm install --prefix "$RUNNER_TEMP/browser-test" --no-audit --no-fund playwright@1.56.1
           "$RUNNER_TEMP/browser-test/node_modules/.bin/playwright" install --with-deps chromium
-          cp -r Frontend/.next/static Frontend/.next/standalone/.next/static
-          cp -r Frontend/public Frontend/.next/standalone/public
-          cp whisper-corpus/microfone.wav /tmp/ditado-microfone.wav
-          STT_URL=http://127.0.0.1:8002 HOSTNAME=127.0.0.1 PORT=3100 node Frontend/.next/standalone/server.js > "$RUNNER_TEMP/frontend.log" 2>&1 &
-          trap 'kill $! 2>/dev/null || true' EXIT
-          for attempt in $(seq 1 60); do curl -fsS http://127.0.0.1:3100/ -o /dev/null && break; sleep 1; done
-          curl -fsS http://127.0.0.1:3100/ -o /dev/null
-          NODE_PATH="$RUNNER_TEMP/browser-test/node_modules" node scripts/demo/test-ditado-medium.cjs
-      - name: Coletar pico de RAM, estado e evidências
-        if: always()
+      - name: Promover somente STT e testar com rollback
+        env:
+          CANDIDATE_URL: ${{ steps.candidato.outputs.url }}
+          PREVIOUS: ${{ steps.candidato.outputs.previous }}
+        shell: bash
         run: |
-          mkdir -p evidencia
-          if docker inspect whisper-experiment >/dev/null 2>&1; then
-            docker exec whisper-experiment cat /sys/fs/cgroup/memory.peak > evidencia/memory-peak.txt || true
-            docker inspect -f '{{.State.OOMKilled}}' whisper-experiment > evidencia/oom.txt
-            docker logs whisper-experiment > evidencia/service.log 2>&1 || true
-            docker rm -f whisper-experiment || true
-          fi
-          if [[ -d evidencias-ditado ]]; then cp -r evidencias-ditado evidencia/ditado; fi
+          set -euo pipefail
+          dir="$RUNNER_TEMP/stt-medium"
+          project=$(node -p 'require(process.argv[1]).projectId' "$dir/.vercel/project.json")
+          team=$(node -p 'require(process.argv[1]).orgId' "$dir/.vercel/project.json")
+          current=$(curl -fsS -H "Authorization: Bearer $VERCEL_TOKEN" "https://api.vercel.com/v9/projects/$project?teamId=$team" | jq -er 'select(.name=="segundochallenge-stt-live") | .targets.production.id')
+          test "$current" = "$PREVIOUS"
+          candidate=$(curl -fsS -H "Authorization: Bearer $VERCEL_TOKEN" "https://api.vercel.com/v13/deployments/${CANDIDATE_URL#https://}?teamId=$team" | jq -er --arg project "$project" 'select(.projectId==$project and .readyState=="READY") | .id')
+          [[ "$candidate" =~ ^dpl_[a-zA-Z0-9]+$ ]]
+          approved=0
+          restore() {
+            if [[ "$approved" == 0 ]]; then
+              echo "Restaurando Small após falha."
+              (cd "$dir" && vercel rollback "$PREVIOUS" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN")
+              curl -fsS --retry 4 --max-time 20 "$WHISPER_BENCHMARK_URL/api/stt/health" | jq -e '.model=="small"'
+            fi
+          }
+          trap restore EXIT
+          (cd "$dir" && vercel promote "$CANDIDATE_URL" --yes --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN")
+          python scripts/demo/benchmark-whisper-medium.py medium evidencias-medium/medium.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          a,b=[json.loads(Path("evidencias-medium/"+n+".json").read_text()) for n in ("small","medium")]
+          assert a["passed"] and b["passed"] and len(a["rows"])==len(b["rows"])==18
+          for mode,limit in (("preview",6),("final",12)):
+              print(mode,"WER small",a[mode]["wer"],"WER medium",b[mode]["wer"],"P95",b[mode]["p95_s"])
+              assert b[mode]["wer"]<=a[mode]["wer"]
+              assert b[mode]["p95_s"]<=limit
+          assert any(b[m]["wer"]<a[m]["wer"] for m in ("preview","final"))
+          PY
+          curl -fsS --max-time 30 https://segundochallenge.vercel.app/api/stt/health | jq -e '.model=="medium" and .preview_model=="medium"'
+          NODE_PATH="$RUNNER_TEMP/browser-test/node_modules" node scripts/demo/test-ditado-medium.cjs
+          python - <<'PY'
+          import json,re
+          from pathlib import Path
+          r=json.loads(Path("evidencias-ditado/resultado.json").read_text())
+          assert not r["errors"]
+          assert re.sub(r"[^\w\s]","",r["afterStop"].lower()).strip()=="como solicitar a tarifa social de energia"
+          PY
+          curl -fsS --max-time 30 https://segundochallenge.vercel.app/api/tts/health | jq -e '.status=="ok"'
+          curl -fsS --max-time 30 -H 'Content-Type: application/json' --data '{"text":"Como solicitar a Tarifa Social de Energia?"}' https://segundochallenge.vercel.app/api/tts -o evidencias-medium/piper.wav
+          python -c 'import wave; assert wave.open("evidencias-medium/piper.wav").getnframes()>0'
+          curl -fsS --max-time 180 -H 'Content-Type: application/json' --data '{"question":"Como solicitar a Tarifa Social de Energia?"}' https://segundochallenge.vercel.app/api/orientar -o evidencias-medium/chat.json
+          jq -e '(.answer|length)>0 and .status!="erro_api" and (.sources|length)>0' evidencias-medium/chat.json
+          approved=1
+          echo "MEDIUM PUBLICADO E VALIDADO"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: whisper-${{ matrix.model }}
-          path: evidencia/
+          name: evidencias-publicacao-medium
+          path: |
+            evidencias-medium/
+            evidencias-ditado/
           if-no-files-found: warn
-  comparar:
-    needs: [corpus, inferencia]
-    if: always()
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: whisper-small
-          path: comparacao
-        continue-on-error: true
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: whisper-medium
-          path: comparacao
-        continue-on-error: true
-      - run: mkdir -p comparacao && python scripts/demo/compare-whisper-medium.py
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: comparacao-whisper
-          path: comparacao/
