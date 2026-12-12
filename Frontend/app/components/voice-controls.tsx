@@ -11,7 +11,7 @@ export function RecordButton({ voice, draft, disabled, descriptionId, onBeforeSt
 }
 export function VoiceInputStatus({ voice, id }: { voice: InputVoice; id: string }) {
   return <div className="voice-input-status" id={id}>
-    <p role="status" aria-live="polite">{voice.active ? voice.status === 'requesting' ? 'Aguardando o microfone…' : voice.status === 'stopping' ? 'Finalizando a transcrição…' : 'Ouvindo e transcrevendo… Use parar ao terminar.' : voice.notice || (voice.supported === false ? 'Gravação indisponível neste navegador. Você pode digitar sua dúvida.' : '')}</p>
+    <p role="status" aria-live="polite">{voice.active ? voice.status === 'requesting' ? 'Aguardando o microfone…' : voice.status === 'stopping' ? 'Concluindo a transcrição. Você já pode revisar ou enviar o texto disponível.' : 'Ouvindo e transcrevendo… Você pode enviar o texto disponível ou parar para revisar.' : voice.notice || (voice.supported === false ? 'Gravação indisponível neste navegador. Você pode digitar sua dúvida.' : '')}</p>
   </div>;
 }
 export function ReplyAudio({ speech, id, text, label, buttonText = "Ouvir resposta" }: { speech: ReturnType<typeof useSpeechOutput>; id: string; text: string; label: string; buttonText?: string }) {

@@ -194,9 +194,18 @@ export default function Page() {
     setInput("");
     navigate("chat");
   }
+  function updateInput(value: string) {
+    // Uma edição do usuário tem prioridade sobre qualquer resultado tardio.
+    if (voice.active) voice.cancel();
+    setInput(value);
+  }
   async function sendMessage(value = input) {
     const text = value.trim();
-    if (!text || loading || voice.active) return;
+    if (!text || loading) return;
+    // Enviar é uma ação explícita: usa exatamente o texto visível e cancela
+    // o microfone e todas as transcrições pendentes antes de limpar o campo.
+    voice.cancel();
+    playbackContext.current.recording = false;
     speech.stop();
     navigate("chat");
     setMessages((current) => [...current, { role: "user", text }]);
@@ -292,14 +301,14 @@ export default function Page() {
                       id="home-question"
                       maxLength={2000}
                       value={input}
-                      onChange={(e) => setInput(e.target.value)}
+                      onChange={(e) => updateInput(e.target.value)}
                       placeholder="Escreva sua dúvida aqui"
-                      readOnly={voice.active}
+                      readOnly={voice.capturing}
                     />
                     <RecordButton onBeforeStart={speech.stop} voice={voice} draft={input} disabled={loading} descriptionId="home-voice-status" />
                     <button
                       aria-label="Iniciar conversa"
-                      disabled={!input.trim() || loading || voice.active}
+                      disabled={!input.trim() || loading}
                     >
                       <ArrowRight size={22} />
                     </button>
@@ -448,9 +457,9 @@ export default function Page() {
                     rows={1}
                     maxLength={2000}
                     value={input}
-                    onChange={(e) => setInput(e.target.value)}
+                    onChange={(e) => updateInput(e.target.value)}
                     placeholder="Escreva sua dúvida aqui"
-                    readOnly={voice.active}
+                    readOnly={voice.capturing}
                     onKeyDown={(e) => {
                       if (
                         e.key === "Enter" &&
@@ -465,7 +474,7 @@ export default function Page() {
                   <RecordButton onBeforeStart={speech.stop} voice={voice} draft={input} disabled={loading} descriptionId="chat-voice-status" />
                   <button
                     type="submit"
-                    disabled={!input.trim() || loading || voice.active}
+                    disabled={!input.trim() || loading}
                     aria-label="Enviar mensagem"
                   >
                     <ArrowUp size={23} />

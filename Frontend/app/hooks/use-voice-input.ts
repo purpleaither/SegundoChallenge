@@ -109,5 +109,7 @@ export function useVoiceInput(onTranscript: (text: string) => void) {
       fail(denied ? 'Permita o acesso ao microfone no navegador ou digite sua dúvida.' : 'Não foi possível iniciar o microfone. Verifique se ele está conectado e disponível.');
     }
   }
-  return { supported, status, notice, active: status !== 'idle', start, stop, cancel };
+  // A gravação bloqueia a edição; a transcrição restante não bloqueia.
+  const capturing = status === 'requesting' || status === 'recording';
+  return { supported, status, notice, active: status !== 'idle', capturing, start, stop, cancel };
 }

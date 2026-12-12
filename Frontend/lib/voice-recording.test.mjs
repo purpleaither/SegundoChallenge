@@ -52,3 +52,26 @@ test('short recordings are transcribed on stop and microphone is released',async
  const mic=stream(),c=setup(async()=>mic);globalThis.fetch=async()=>Response.json({text:'Saúde'});
  await c.render().start('');c.push(16000);assert.deepEqual(c.received,[]);c.render().stop();await tick();assert.equal(c.received.at(-1),'Saúde');assert.ok(mic.stopped());assert.equal(c.render().status,'idle');c.dispose();
 });
+
+test('stopping releases editing before the pending Whisper response finishes',async()=>{
+ const mic=stream(),c=setup(async()=>mic);
+ let calls=0,finish;globalThis.fetch=()=>++calls===1?Promise.resolve(Response.json({text:'Primeira parte'})):new Promise(r=>finish=r);
+ await c.render().start('');c.push(40000);await tick();
+ assert.equal(c.render().capturing,true);assert.equal(c.received.at(-1),'Primeira parte');
+ c.push(32000);await tick();assert.equal(calls,2);
+ c.render().stop();await tick();
+ assert.equal(c.render().status,'stopping');assert.equal(c.render().capturing,false);assert.ok(mic.stopped());
+ // An edit or explicit send cancels the pending result instead of replacing the draft.
+ c.render().cancel();assert.equal(c.render().active,false);
+ finish(Response.json({text:'Resposta atrasada'}));await tick();
+ assert.deepEqual(c.received,['Primeira parte']);c.dispose();
+});
+test('explicit send can cancel a live recording with an outstanding preview',async()=>{
+ const mic=stream(),c=setup(async()=>mic);
+ let calls=0,finish,requestSignal;
+ globalThis.fetch=(_,options)=>++calls===1?Promise.resolve(Response.json({text:'Mensagem disponível'})):new Promise(r=>{finish=r;requestSignal=options.signal;});
+ await c.render().start('');c.push(40000);await tick();c.push(32000);await tick();
+ assert.equal(c.received.at(-1),'Mensagem disponível');
+ c.render().cancel();assert.equal(c.render().status,'idle');assert.equal(c.render().capturing,false);assert.ok(mic.stopped());assert.equal(requestSignal.aborted,true);
+ finish(Response.json({text:'Não deve sobrescrever'}));await tick();assert.deepEqual(c.received,['Mensagem disponível']);c.dispose();
+});
