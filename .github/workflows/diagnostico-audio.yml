@@ -1,0 +1,97 @@
+name: Diagnóstico de áudio em produção
+
+on:
+  push:
+    branches: [diagnostico-audio-20261212]
+    paths:
+      - .github/workflows/diagnostico-audio.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verificar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Preparar áudio sintético
+        shell: bash
+        run: |
+          mkdir -p evidencias-audio
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng
+          espeak-ng -v pt-br -s 145 -w evidencias-audio/pergunta.wav "Como solicitar a Tarifa Social de Energia?"
+      - name: Verificar saúde e inferência real dos serviços
+        shell: bash
+        run: |
+          set +e
+          out=evidencias-audio
+          printf 'origem,teste,http,tempo_s,curl_exit\n' > "$out/status.csv"
+          probe() {
+            local origem="$1" teste="$2" url="$3" extension="$4"
+            shift 4
+            local prefix="$out/$origem-$teste"
+            local result
+            result=$(curl -sS --connect-timeout 15 --max-time 100 -D "$prefix.headers" -o "$prefix.$extension" -w '%{http_code},%{time_total}' "$@" "$url" 2>"$prefix.stderr")
+            local rc=$?
+            printf '%s,%s,%s,%s\n' "$origem" "$teste" "$result" "$rc" | tee -a "$out/status.csv"
+          }
+          for origem in frontend servicos; do
+            if [[ "$origem" == frontend ]]; then
+              base=https://segundochallenge.vercel.app
+            else
+              base=https://segundochallenge-services.vercel.app
+            fi
+            probe "$origem" api-health "$base/api/health" json
+            probe "$origem" stt-health "$base/api/stt/health" json
+            probe "$origem" tts-health "$base/api/tts/health" json
+            probe "$origem" tts "$base/api/tts" wav -X POST -H 'Content-Type: application/json' --data '{"text":"Teste de leitura em voz alta."}'
+            probe "$origem" stt-preview "$base/api/stt?preview=true" json -X POST -H 'Content-Type: audio/wav' --data-binary "@$out/pergunta.wav"
+            probe "$origem" stt-final "$base/api/stt" json -X POST -H 'Content-Type: audio/wav' --data-binary "@$out/pergunta.wav"
+          done
+          python - <<'PY'
+          import csv, json, pathlib, wave, re, unicodedata
+          out = pathlib.Path("evidencias-audio")
+          rows = list(csv.DictReader((out / "status.csv").open()))
+          failures = []
+          for row in rows:
+              name = row["origem"] + "-" + row["teste"]
+              ok = row["http"] == "200" and row["curl_exit"] == "0"
+              detail = ""
+              try:
+                  if row["teste"] == "tts" and ok:
+                      with wave.open(str(out / (name + ".wav")), "rb") as w:
+                          assert w.getnframes() > 0
+                          detail = f"WAV: {w.getframerate()} Hz; {w.getnframes()/w.getframerate():.2f} s"
+                  elif ok:
+                      obj = json.loads((out / (name + ".json")).read_text())
+                      if row["teste"].startswith("stt-") and row["teste"] != "stt-health":
+                          text = obj.get("text", "")
+                          norm = "".join(c for c in unicodedata.normalize("NFD", text.lower()) if unicodedata.category(c) != "Mn")
+                          assert "tarifa" in norm and "energia" in norm, "Transcricao nao corresponde ao audio de teste"
+                          detail = text
+                      else:
+                          detail = json.dumps(obj, ensure_ascii=False)[:300]
+                  else:
+                      ext = ".wav" if row["teste"] == "tts" else ".json"
+                      file = out / (name + ext)
+                      if file.exists():
+                          detail = file.read_bytes()[:500].decode("utf-8", "replace")
+              except Exception as e:
+                  ok = False
+                  detail = str(e)
+              print(f"{name}: {'OK' if ok else 'FALHA'} | {row['http']} | {row['tempo_s']} s | {detail}")
+              if not ok:
+                  failures.append(name)
+          if failures:
+              raise SystemExit("Falhas: " + ", ".join(failures))
+          PY
+      - name: Salvar evidências
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostico-audio
+          path: evidencias-audio/
+          if-no-files-found: warn
+          retention-days: 7
