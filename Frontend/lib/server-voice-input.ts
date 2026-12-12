@@ -54,7 +54,7 @@ export function pcmWav(chunks: Float32Array[], sampleRate: number, frames: numbe
 }
 
 // Cumulative previews always reinterpret the recording from its beginning.
-export const LIVE_PREVIEW_SECONDS = 1.2;
+export const LIVE_PREVIEW_SECONDS = 1.0;
 export const LIVE_REFRESH_SECONDS = 1.5;
 export const LIVE_WINDOW_SECONDS = 4.8;
 export const LIVE_OVERLAP_SECONDS = 0.8;
