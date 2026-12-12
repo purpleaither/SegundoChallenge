@@ -16,6 +16,8 @@ def wav(seconds=0.1):
 
 class SttTests(unittest.TestCase):
     def setUp(self):
+        self.previous_fast=stt.FAST_PREVIEW
+        stt.FAST_PREVIEW=False
         self.previous=stt.model
         self.previous_preview=stt.preview_model
         self.previous_single=stt.SINGLE_MODEL
@@ -32,6 +34,7 @@ class SttTests(unittest.TestCase):
         stt.preview_model=stt.model
         self.client=TestClient(stt.app)
     def tearDown(self):
+        stt.FAST_PREVIEW=self.previous_fast
         stt.model=self.previous
         stt.preview_model=self.previous_preview
         stt.SINGLE_MODEL=self.previous_single
@@ -49,6 +52,14 @@ class SttTests(unittest.TestCase):
         r=self.client.post('/api/stt?preview=true',content=wav(),headers={'Content-Type':'audio/wav'})
         self.assertEqual(r.status_code,200)
         self.assertEqual(self.calls[0]['beam_size'],3)
+
+    def test_published_small_fast_preview_reference(self):
+        stt.FAST_PREVIEW=True
+        for route in ('/api/stt?preview=true','/api/stt'):
+            self.assertEqual(self.client.post(route,content=wav(),headers={'Content-Type':'audio/wav'}).status_code,200)
+        self.assertEqual([c['beam_size'] for c in self.calls],[1,5])
+        self.assertEqual([c['without_timestamps'] for c in self.calls],[True,False])
+        self.assertEqual([c['condition_on_previous_text'] for c in self.calls],[False,True])
 
     def test_single_model_releases_preview_before_final_allocation(self):
         stt.SINGLE_MODEL=True
@@ -75,7 +86,7 @@ class SttTests(unittest.TestCase):
 
     def test_single_shared_model_reused_for_preview_and_final(self):
         stt.SINGLE_MODEL=True
-        stt.MODEL_NAME=stt.PREVIEW_MODEL_NAME='small'
+        stt.MODEL_NAME=stt.PREVIEW_MODEL_NAME='medium'
         stt.model=stt.preview_model=None
         def transcribe(audio, **kwargs):
             self.calls.append(kwargs)
@@ -88,9 +99,9 @@ class SttTests(unittest.TestCase):
                 self.assertEqual(response.json()['text'],'Tarifa Social de Energia')
                 self.assertIs(stt.model,engine)
                 self.assertIs(stt.preview_model,engine)
-            factory.assert_called_once_with('small')
+            factory.assert_called_once_with('medium')
             self.assertEqual([c['beam_size'] for c in self.calls],[3,5,3,5])
-            self.assertEqual(self.client.get('/api/stt/health').json()['model'],'small')
+            self.assertEqual(self.client.get('/api/stt/health').json()['model'],'medium')
 
     def test_invalid_empty_and_oversize(self):
         for data,mime,status in [(b'x','text/plain',415),(b'','audio/wav',422),(b'x','audio/wav',422),(b'x'*(stt.MAX_BYTES+1),'audio/webm',413)]:

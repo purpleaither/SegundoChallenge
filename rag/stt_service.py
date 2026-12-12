@@ -15,6 +15,8 @@ MAX_SECONDS = 60
 MODEL_NAME = os.environ.get('STT_MODEL', 'large-v3-turbo')
 PREVIEW_MODEL_NAME = os.environ.get('STT_PREVIEW_MODEL', 'small')
 SINGLE_MODEL = os.environ.get('STT_SINGLE_MODEL', '0') == '1'
+# Reproduce the published Small configuration only in the comparison arm.
+FAST_PREVIEW = os.environ.get('STT_FAST_PREVIEW', '0') == '1'
 model = None
 preview_model = None
 lock = threading.Lock()
@@ -86,9 +88,12 @@ def transcribe(data, preview=False):
     try:
         audio = decode_audio(data)
         selected = select_model(preview)
-        segments, _ = selected.transcribe(audio, language='pt', beam_size=3 if preview else 5,
+        fast = preview and FAST_PREVIEW
+        segments, _ = selected.transcribe(audio, language='pt',
+            beam_size=1 if fast else (3 if preview else 5),
+            best_of=1 if fast else 5, without_timestamps=fast,
             vad_filter=True, vad_parameters={'min_silence_duration_ms': 500, 'speech_pad_ms': 300},
-            condition_on_previous_text=True, temperature=0.0)
+            condition_on_previous_text=not fast, temperature=0.0)
         text = ' '.join(s.text.strip() for s in segments if s.no_speech_prob < 0.6).strip()
         return {'text': text, 'language': 'pt-BR'}
     except HTTPException:
