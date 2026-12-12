@@ -29,6 +29,32 @@ const origin = 'https://segundochallenge.vercel.app/';
    const field=page.locator('#home-question');
    const record=page.getByRole('button',{name:'Gravar pergunta por áudio',exact:true});
    await record.waitFor();
+   // Observe the actual DOM value every 40 ms starting from the click, rather
+   // than rounding the first visible result up to a one-second sample.
+   await page.evaluate(()=>{
+     document.addEventListener('click',event=>{
+       const button=event.target.closest('button');
+       if(button?.getAttribute('aria-label')!=='Gravar pergunta por áudio')return;
+       const started=performance.now();
+       window.__ditadoEvidence={firstTextMs:null,firstText:null,firstSendEnabledMs:null,updates:[]};
+       let previous='';
+       const timer=setInterval(()=>{
+         const field=document.querySelector('#home-question');
+         const value=field?.value||'';
+         const data=window.__ditadoEvidence;
+         const elapsed=Math.round(performance.now()-started);
+         if(value.trim() && value!==previous){
+           previous=value;
+           data.updates.push({ms:elapsed,text:value});
+           if(data.firstTextMs===null){data.firstTextMs=elapsed;data.firstText=value;}
+         }
+         const send=document.querySelector('button[aria-label="Iniciar conversa"]');
+         if(value.trim() && send && !send.disabled && data.firstSendEnabledMs===null)data.firstSendEnabledMs=elapsed;
+         if(elapsed>25000)clearInterval(timer);
+       },40);
+       window.__stopDitadoEvidence=()=>clearInterval(timer);
+     },{capture:true,once:true});
+   });
    start=Date.now();
    await record.click({timeout:15000});
    await page.getByRole('button',{name:'Parar gravação',exact:true}).waitFor({timeout:15000});
@@ -36,19 +62,26 @@ const origin = 'https://segundochallenge.vercel.app/';
      await page.waitForTimeout(1000);
      const item={ms:Date.now()-start,text:await field.inputValue(),sendEnabled:await page.getByRole('button',{name:'Iniciar conversa',exact:true}).isEnabled()};
      evidence.samples.push(item);console.log('HOME',JSON.stringify(item));
-     if(item.text.trim()&&evidence.firstTextMs==null){
-       evidence.firstTextMs=item.ms;
+     if(item.text.trim()&&!evidence.firstTextScreenshot){
+       evidence.firstTextScreenshot=true;
        await page.screenshot({path:'evidencias-ditado/primeiro-texto.png'});
      }
    }
+   Object.assign(evidence,await page.evaluate(()=>window.__ditadoEvidence||{}));
    await page.screenshot({path:'evidencias-ditado/durante-gravacao.png'});
    await page.getByRole('button',{name:'Parar gravação',exact:true}).click();
    await page.waitForTimeout(4000);
    evidence.afterStop=await field.inputValue();
+   await page.evaluate(()=>window.__stopDitadoEvidence?.());
    await page.screenshot({path:'evidencias-ditado/apos-parar.png'});
    assert.ok(evidence.firstTextMs!=null,'A caixa inicial permaneceu vazia durante a gravação.');
    assert.ok(evidence.firstTextMs<=6000,'Texto inicial não apareceu em até 6 segundos.');
-   assert.ok(evidence.samples.some(x=>x.text.trim()&&x.sendEnabled),'Envio indisponível com texto reconhecido.');
+   assert.ok(evidence.firstSendEnabledMs!=null,'Envio indisponível com texto reconhecido.');
+   assert.ok(evidence.firstSendEnabledMs-evidence.firstTextMs<=200,'Envio não foi habilitado junto com o texto.');
+   assert.ok(evidence.requests.some(r=>r.status===200&&r.url.includes('preview=true')),'Nenhuma prévia real aprovada.');
+   const normalized=([...(evidence.updates||[]).map(x=>x.text),evidence.afterStop]).join(' ').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
+   assert.ok(normalized.includes('energia') && (normalized.includes('tarifa')||normalized.includes('social')),'Transcrição no navegador não preservou os termos do assunto.');
+   console.log('Primeiro texto real',evidence.firstTextMs,'ms; envio',evidence.firstSendEnabledMs,'ms');
  } catch(e){failed=e; evidence.failure=e.message;}
  finally{await context?.close();await browser.close();await fs.writeFile('evidencias-ditado/resultado.json',JSON.stringify(evidence,null,2));console.log(JSON.stringify(evidence,null,2));}
  if(failed)throw failed;

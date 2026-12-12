@@ -45,10 +45,16 @@ class SttTests(unittest.TestCase):
         self.assertEqual(r.json()['text'],'Preciso de ajuda.')
         self.assertIn('no-store',r.headers['cache-control'])
         self.assertEqual(self.calls[0]['language'],'pt')
+        self.assertEqual(self.calls[0]['beam_size'],5)
+        self.assertFalse(self.calls[0]['without_timestamps'])
+        self.assertTrue(self.calls[0]['condition_on_previous_text'])
     def test_preview_uses_fast_model(self):
         r=self.client.post('/api/stt?preview=true',content=wav(),headers={'Content-Type':'audio/wav'})
         self.assertEqual(r.status_code,200)
-        self.assertEqual(self.calls[0]['beam_size'],3)
+        self.assertEqual(self.calls[0]['beam_size'],1)
+        self.assertEqual(self.calls[0]['best_of'],1)
+        self.assertTrue(self.calls[0]['without_timestamps'])
+        self.assertFalse(self.calls[0]['condition_on_previous_text'])
 
     def test_single_model_releases_preview_before_final_allocation(self):
         stt.SINGLE_MODEL=True
@@ -89,7 +95,7 @@ class SttTests(unittest.TestCase):
                 self.assertIs(stt.model,engine)
                 self.assertIs(stt.preview_model,engine)
             factory.assert_called_once_with('small')
-            self.assertEqual([c['beam_size'] for c in self.calls],[3,5,3,5])
+            self.assertEqual([c['beam_size'] for c in self.calls],[1,5,1,5])
             self.assertEqual(self.client.get('/api/stt/health').json()['model'],'small')
 
     def test_invalid_empty_and_oversize(self):

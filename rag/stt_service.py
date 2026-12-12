@@ -86,9 +86,12 @@ def transcribe(data, preview=False):
     try:
         audio = decode_audio(data)
         selected = select_model(preview)
-        segments, _ = selected.transcribe(audio, language='pt', beam_size=3 if preview else 5,
+        # Preview decodes a short rolling window. Avoid repeated beam searches
+        # and timestamp generation; the final endpoint retains the original settings.
+        segments, _ = selected.transcribe(audio, language='pt', beam_size=1 if preview else 5,
+            best_of=1 if preview else 5, without_timestamps=preview,
             vad_filter=True, vad_parameters={'min_silence_duration_ms': 500, 'speech_pad_ms': 300},
-            condition_on_previous_text=True, temperature=0.0)
+            condition_on_previous_text=not preview, temperature=0.0)
         text = ' '.join(s.text.strip() for s in segments if s.no_speech_prob < 0.6).strip()
         return {'text': text, 'language': 'pt-BR'}
     except HTTPException:

@@ -1,0 +1,108 @@
+name: Otimizar ditado Whisper em produção
+on:
+  push:
+    branches: [otimizar-whisper-ao-vivo-20261212]
+    paths:
+      - .github/workflows/otimizar-whisper-ao-vivo.yml
+      - deploy/vercel/verify_stt_live_candidate.py
+      - rag/stt_service.py
+      - rag/test_stt_service.py
+      - scripts/demo/test-ditado-producao.cjs
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: segundochallenge-services-production
+  cancel-in-progress: false
+jobs:
+  publicar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_SCOPE: tcc-3
+      VERCEL_TELEMETRY_DISABLED: '1'
+      STT_PROJECT: segundochallenge-stt-live
+      STT_URL: https://segundochallenge-stt-live.vercel.app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validar código e preparar áudio de referência
+        shell: bash
+        run: |
+          test -n "$VERCEL_TOKEN"
+          python3 -m py_compile deploy/vercel/verify_stt_live_candidate.py rag/stt_service.py
+          python3 -m pip install -r rag/requirements-stt.txt httpx
+          (cd rag && python3 -m unittest test_stt_service)
+          node --check scripts/demo/test-ditado-producao.cjs
+          npm install -g vercel@68.9.0
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg espeak-ng
+          espeak-ng -v pt-br -s 145 -w /tmp/pergunta-espeak.wav "Como solicitar a Tarifa Social de Energia?"
+          curl --fail --silent --show-error --max-time 30 -H 'Content-Type: application/json' --data '{"text":"Como solicitar a Tarifa Social de Energia?"}' https://segundochallenge.vercel.app/api/tts -o /tmp/pergunta.wav
+          ffmpeg -y -i /tmp/pergunta.wav -t 1.6 -ac 1 -ar 16000 -c:a pcm_s16le /tmp/pergunta-curta.wav
+          ffmpeg -y -i /tmp/pergunta.wav -af apad -t 30 -ac 1 -ar 48000 -c:a pcm_s16le /tmp/ditado-microfone.wav
+      - name: Construir candidato apenas do projeto de Whisper
+        id: candidato
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/stt-live"
+          mkdir -p "$dir/rag"
+          cp rag/STT.vercel.Dockerfile rag/stt_service.py rag/requirements-stt.txt "$dir/rag/"
+          cp deploy/vercel/stt-only.json "$dir/vercel.json"
+          cd "$dir"
+          vercel link --project "$STT_PROJECT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes
+          project=$(node -p 'require("./.vercel/project.json").projectId')
+          team=$(node -p 'require("./.vercel/project.json").orgId')
+          test "$project" != "prj_cfkP2MDpyKW7MpEyZ19dM1311cK7"
+          test "$project" != "prj_zHSlKFUqdhm16rbIcoTGRLF2mDJn"
+          old=$(curl --silent --show-error --fail -H "Authorization: Bearer $VERCEL_TOKEN" "https://api.vercel.com/v9/projects/$project?teamId=$team" | jq -er 'select(.name=="segundochallenge-stt-live") | .targets.production.id')
+          [[ "$old" =~ ^dpl_[a-zA-Z0-9]+$ ]]
+          echo "previous=$old" >> "$GITHUB_OUTPUT"
+          url=$(vercel deploy --prod --skip-domain --project "$STT_PROJECT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes)
+          [[ "$url" =~ ^https://[a-zA-Z0-9.-]+\.vercel\.app$ ]]
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Candidato Whisper: $url"
+      - name: Comparar latência e qualidade no Whisper real
+        env:
+          CANDIDATE_URL: ${{ steps.candidato.outputs.url }}
+        run: python3 deploy/vercel/verify_stt_live_candidate.py "$STT_URL" "$CANDIDATE_URL" /tmp/pergunta.wav /tmp/pergunta-curta.wav
+      - name: Promover e validar no site público, com rollback isolado
+        env:
+          CANDIDATE_URL: ${{ steps.candidato.outputs.url }}
+          PREVIOUS_DEPLOYMENT: ${{ steps.candidato.outputs.previous }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/browser-test" --no-audit --no-fund playwright@1.56.1
+          "$RUNNER_TEMP/browser-test/node_modules/.bin/playwright" install --with-deps chromium
+          (
+            cd "$RUNNER_TEMP/stt-live"
+            vercel promote "$CANDIDATE_URL" --yes --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN"
+          )
+          if ! (
+            set -e
+            python3 deploy/vercel/verify_stt_only.py "$STT_URL" /tmp/pergunta-espeak.wav &&
+            python3 deploy/vercel/verify_voice_candidate.py https://segundochallenge.vercel.app --voice-only &&
+            NODE_PATH="$RUNNER_TEMP/browser-test/node_modules" node scripts/demo/test-ditado-producao.cjs
+          ); then
+            echo "Falha na validação pública: restaurando somente o Whisper anterior."
+            cd "$RUNNER_TEMP/stt-live"
+            vercel rollback "$PREVIOUS_DEPLOYMENT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidencias-otimizacao-whisper
+          path: |
+            evidencias-stt-live/
+            evidencias-publicacao-voz/
+            evidencias-ditado/
+          if-no-files-found: warn
