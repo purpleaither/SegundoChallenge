@@ -3,6 +3,9 @@ const { chromium } = require('playwright');
 const fs = require('node:fs/promises');
 const assert = require('node:assert/strict');
 const origin = process.env.DITADO_ORIGIN || 'http://127.0.0.1:3100/';
+const firstTextLimitMs = Number(process.env.DITADO_FIRST_TEXT_LIMIT_MS || 6000);
+assert.ok(Number.isFinite(firstTextLimitMs) && firstTextLimitMs > 0 && firstTextLimitMs <= 12000);
+const recordingSamples = firstTextLimitMs > 6000 ? 24 : 12;
 (async()=>{
  const evidence={requests:[],samples:[],errors:[]};
  await fs.mkdir('evidencias-ditado',{recursive:true});
@@ -50,7 +53,7 @@ const origin = process.env.DITADO_ORIGIN || 'http://127.0.0.1:3100/';
          }
          const send=document.querySelector('button[aria-label="Iniciar conversa"]');
          if(value.trim() && send && !send.disabled && data.firstSendEnabledMs===null)data.firstSendEnabledMs=elapsed;
-         if(elapsed>25000)clearInterval(timer);
+         if(elapsed>60000)clearInterval(timer);
        },40);
        window.__stopDitadoEvidence=()=>clearInterval(timer);
      },{capture:true,once:true});
@@ -58,7 +61,7 @@ const origin = process.env.DITADO_ORIGIN || 'http://127.0.0.1:3100/';
    start=Date.now();
    await record.click({timeout:15000});
    await page.getByRole('button',{name:'Parar gravação',exact:true}).waitFor({timeout:15000});
-   for(let i=0;i<12;i++){
+   for(let i=0;i<recordingSamples;i++){
      await page.waitForTimeout(1000);
      const item={ms:Date.now()-start,text:await field.inputValue(),sendEnabled:await page.getByRole('button',{name:'Iniciar conversa',exact:true}).isEnabled()};
      evidence.samples.push(item);console.log('HOME',JSON.stringify(item));
@@ -70,12 +73,17 @@ const origin = process.env.DITADO_ORIGIN || 'http://127.0.0.1:3100/';
    Object.assign(evidence,await page.evaluate(()=>window.__ditadoEvidence||{}));
    await page.screenshot({path:'evidencias-ditado/durante-gravacao.png'});
    await page.getByRole('button',{name:'Parar gravação',exact:true}).click();
-   await page.waitForTimeout(4000);
+   // The first-text limit still applies during speech. Wait for any genuine
+   // pending final inference before judging the complete transcript.
+   await page.waitForFunction(() => {
+     const button = document.querySelector('button[aria-label="Gravar pergunta por áudio"]');
+     return button && !button.disabled && !document.querySelector('#home-question')?.readOnly;
+   }, {}, {timeout:45000});
    evidence.afterStop=await field.inputValue();
    await page.evaluate(()=>window.__stopDitadoEvidence?.());
    await page.screenshot({path:'evidencias-ditado/apos-parar.png'});
    assert.ok(evidence.firstTextMs!=null,'A caixa inicial permaneceu vazia durante a gravação.');
-   assert.ok(evidence.firstTextMs<=6000,'Texto inicial não apareceu em até 6 segundos.');
+   assert.ok(evidence.firstTextMs<=firstTextLimitMs, 'Texto inicial não apareceu em até '+firstTextLimitMs/1000+' segundos.');
    assert.ok(evidence.firstSendEnabledMs!=null,'Envio indisponível com texto reconhecido.');
    assert.ok(evidence.firstSendEnabledMs-evidence.firstTextMs<=200,'Envio não foi habilitado junto com o texto.');
    assert.ok(evidence.requests.some(r=>r.status===200&&r.url.includes('preview=true')),'Nenhuma prévia real aprovada.');

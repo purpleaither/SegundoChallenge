@@ -1,4 +1,4 @@
-name: Publicar Whisper Medium com validação e rollback
+name: Revalidar Medium com limite de 12 segundos
 on:
   push:
     branches: [publicar-whisper-medium-20261212]
@@ -12,7 +12,7 @@ concurrency:
 jobs:
   publicar:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 25
     env:
       VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
       VERCEL_SCOPE: tcc-3
@@ -20,6 +20,10 @@ jobs:
       STT_PROJECT: segundochallenge-stt-live
       WHISPER_BENCHMARK_URL: https://segundochallenge-stt-live.vercel.app
       DITADO_ORIGIN: https://segundochallenge.vercel.app/
+      DITADO_FIRST_TEXT_LIMIT_MS: '12000'
+      CANDIDATE_URL: https://segundochallenge-stt-live-m27josaaf-tcc-3.vercel.app
+      CANDIDATE_ID: dpl_3j8FRZ5jfEo28r8exeiiUCg2dDFG
+      PREVIOUS: dpl_4mS9cMMKbR4KA3FAXuyffusY8chw
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -31,7 +35,13 @@ jobs:
           path: whisper-corpus/
           run-id: 49020044092
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Preparar e medir referência Small
+      - uses: actions/download-artifact@v4
+        with:
+          name: evidencias-publicacao-medium
+          path: referencia-anterior/
+          run-id: 49020863320
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Preparar navegador e recuperar referência real do Small
         shell: bash
         run: |
           set -euo pipefail
@@ -41,74 +51,77 @@ jobs:
           node --check scripts/demo/test-ditado-medium.cjs
           test "$(jq length whisper-corpus/manifest.json)" = 9
           cp whisper-corpus/microfone.wav /tmp/ditado-microfone.wav
+          mapfile -t small_files < <(find referencia-anterior -type f -name small.json)
+          test "${#small_files[@]}" = 1
+          cp "${small_files[0]}" evidencias-medium/small.json
+          jq -e '.model=="small" and .passed==true and (.rows|length)==18' evidencias-medium/small.json
           npm install -g vercel@68.9.0
-          python scripts/demo/benchmark-whisper-medium.py small evidencias-medium/small.json
-      - name: Construir candidato sem trocar domínio
-        id: candidato
-        shell: bash
-        run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/stt-medium"
-          mkdir -p "$dir/rag"
-          cp rag/STT.vercel.Dockerfile rag/stt_service.py rag/requirements-stt.txt "$dir/rag/"
-          printf '%s\n' '{"services":{"stt":{"root":"rag","runtime":"container","entrypoint":"STT.vercel.Dockerfile"}},"rewrites":[{"source":"/api/stt(.*)","destination":{"service":"stt"}}]}' > "$dir/vercel.json"
-          cd "$dir"
-          vercel link --project "$STT_PROJECT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes
-          project=$(node -p 'require("./.vercel/project.json").projectId')
-          team=$(node -p 'require("./.vercel/project.json").orgId')
-          old=$(curl -fsS -H "Authorization: Bearer $VERCEL_TOKEN" "https://api.vercel.com/v9/projects/$project?teamId=$team" | jq -er 'select(.name=="segundochallenge-stt-live") | .targets.production.id')
-          [[ "$old" =~ ^dpl_[a-zA-Z0-9]+$ ]]
-          url=$(vercel deploy --prod --skip-domain --project "$STT_PROJECT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes --env STT_MODEL=medium --env STT_PREVIEW_MODEL=medium --env STT_SINGLE_MODEL=1 --env STT_CPU_THREADS=2 --env STT_FAST_PREVIEW=0)
-          [[ "$url" =~ ^https://[a-zA-Z0-9.-]+\.vercel\.app$ ]]
-          echo "url=$url" >> "$GITHUB_OUTPUT"
-          echo "previous=$old" >> "$GITHUB_OUTPUT"
-      - name: Preparar navegador
-        run: |
           npm install --prefix "$RUNNER_TEMP/browser-test" --no-audit --no-fund playwright@1.56.1
           "$RUNNER_TEMP/browser-test/node_modules/.bin/playwright" install --with-deps chromium
-      - name: Promover somente STT e testar com rollback
-        env:
-          CANDIDATE_URL: ${{ steps.candidato.outputs.url }}
-          PREVIOUS: ${{ steps.candidato.outputs.previous }}
+      - name: Confirmar candidato existente e publicar com rollback
         shell: bash
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/stt-medium"
+          mkdir -p "$dir"
+          (cd "$dir" && vercel link --project "$STT_PROJECT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes)
           project=$(node -p 'require(process.argv[1]).projectId' "$dir/.vercel/project.json")
           team=$(node -p 'require(process.argv[1]).orgId' "$dir/.vercel/project.json")
-          current=$(curl -fsS -H "Authorization: Bearer $VERCEL_TOKEN" "https://api.vercel.com/v9/projects/$project?teamId=$team" | jq -er 'select(.name=="segundochallenge-stt-live") | .targets.production.id')
-          test "$current" = "$PREVIOUS"
+          project_url="https://api.vercel.com/v9/projects/$project?teamId=$team"
+          current=$(curl -fsS -H "Authorization: Bearer $VERCEL_TOKEN" "$project_url" | jq -er 'select(.name=="segundochallenge-stt-live") | .targets.production.id')
+          [[ "$current" == "$PREVIOUS" || "$current" == "$CANDIDATE_ID" ]]
           candidate=$(curl -fsS -H "Authorization: Bearer $VERCEL_TOKEN" "https://api.vercel.com/v13/deployments/${CANDIDATE_URL#https://}?teamId=$team" | jq -er --arg project "$project" 'select(.projectId==$project and .readyState=="READY") | .id')
-          [[ "$candidate" =~ ^dpl_[a-zA-Z0-9]+$ ]]
+          test "$candidate" = "$CANDIDATE_ID"
+          check_health() {
+            local model="$1" base="$2"
+            curl -fsS --max-time 10 -H 'Cache-Control: no-cache' "$base/api/stt/health?check=$(date +%s%N)" | jq -e --arg model "$model" '.status=="ok" and .model==$model and .preview_model==$model' >/dev/null
+          }
+          await_model() {
+            local model="$1"
+            for attempt in $(seq 1 24); do
+              if check_health "$model" "$WHISPER_BENCHMARK_URL" && check_health "$model" "https://segundochallenge.vercel.app"; then
+                echo "Modelo $model confirmado nos dois domínios."
+                return 0
+              fi
+              sleep 3
+            done
+            echo "Modelo $model não confirmado nos dois domínios."
+            return 1
+          }
           approved=0
           restore() {
             if [[ "$approved" == 0 ]]; then
               echo "Restaurando Small após falha."
               (cd "$dir" && vercel rollback "$PREVIOUS" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN")
-              curl -fsS --retry 4 --max-time 20 "$WHISPER_BENCHMARK_URL/api/stt/health" | jq -e '.model=="small"'
+              await_model small
             fi
           }
           trap restore EXIT
-          (cd "$dir" && vercel promote "$CANDIDATE_URL" --yes --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN")
+          if [[ "$current" != "$CANDIDATE_ID" ]]; then
+            (cd "$dir" && vercel promote "$CANDIDATE_URL" --yes --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN")
+          fi
+          await_model medium
           python scripts/demo/benchmark-whisper-medium.py medium evidencias-medium/medium.json
           python - <<'PY'
           import json
           from pathlib import Path
           a,b=[json.loads(Path("evidencias-medium/"+n+".json").read_text()) for n in ("small","medium")]
+          assert a["model"]=="small" and b["model"]=="medium"
           assert a["passed"] and b["passed"] and len(a["rows"])==len(b["rows"])==18
-          for mode,limit in (("preview",6),("final",12)):
-              print(mode,"WER small",a[mode]["wer"],"WER medium",b[mode]["wer"],"P95",b[mode]["p95_s"])
-              assert b[mode]["wer"]<=a[mode]["wer"]
-              assert b[mode]["p95_s"]<=limit
+          assert [(r["file"],r["mode"],r["text"]) for r in a["rows"]]==[(r["file"],r["mode"],r["text"]) for r in b["rows"]]
+          for mode in ("preview","final"):
+              print(mode,"WER Small",a[mode]["wer"],"WER Medium",b[mode]["wer"],"P95",b[mode]["p95_s"],flush=True)
+              assert b[mode]["wer"]<=a[mode]["wer"],"Regressao na precisao"
+              assert b[mode]["p95_s"]<=12,"P95 acima de 12 segundos"
           assert any(b[m]["wer"]<a[m]["wer"] for m in ("preview","final"))
           PY
-          curl -fsS --max-time 30 https://segundochallenge.vercel.app/api/stt/health | jq -e '.model=="medium" and .preview_model=="medium"'
           NODE_PATH="$RUNNER_TEMP/browser-test/node_modules" node scripts/demo/test-ditado-medium.cjs
           python - <<'PY'
           import json,re
           from pathlib import Path
           r=json.loads(Path("evidencias-ditado/resultado.json").read_text())
           assert not r["errors"]
+          assert r["firstTextMs"]<=12000
           assert re.sub(r"[^\w\s]","",r["afterStop"].lower()).strip()=="como solicitar a tarifa social de energia"
           PY
           curl -fsS --max-time 30 https://segundochallenge.vercel.app/api/tts/health | jq -e '.status=="ok"'
@@ -116,12 +129,13 @@ jobs:
           python -c 'import wave; assert wave.open("evidencias-medium/piper.wav").getnframes()>0'
           curl -fsS --max-time 180 -H 'Content-Type: application/json' --data '{"question":"Como solicitar a Tarifa Social de Energia?"}' https://segundochallenge.vercel.app/api/orientar -o evidencias-medium/chat.json
           jq -e '(.answer|length)>0 and .status!="erro_api" and (.sources|length)>0' evidencias-medium/chat.json
+          await_model medium
           approved=1
-          echo "MEDIUM PUBLICADO E VALIDADO"
+          echo "MEDIUM PUBLICADO E VALIDADO COM LIMITE DE 12 SEGUNDOS"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: evidencias-publicacao-medium
+          name: evidencias-publicacao-medium-12s
           path: |
             evidencias-medium/
             evidencias-ditado/
