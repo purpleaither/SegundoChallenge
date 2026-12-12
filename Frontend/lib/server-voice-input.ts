@@ -53,9 +53,9 @@ export function pcmWav(chunks: Float32Array[], sampleRate: number, frames: numbe
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-// Re-evaluate only the current short window; retain a little previous speech for words
-// spanning its boundary. A preview is provisional until the window is committed.
+// Cumulative previews always reinterpret the recording from its beginning.
 export const LIVE_PREVIEW_SECONDS = 1.6;
+export const LIVE_REFRESH_SECONDS = 2.0;
 export const LIVE_WINDOW_SECONDS = 4.8;
 export const LIVE_OVERLAP_SECONDS = 0.8;
 
@@ -75,11 +75,7 @@ export function mergeTranscriptOverlap(previous: string, current: string): strin
 export class ProgressiveTranscriber {
   private chunks: Float32Array[] = [];
   private frames = 0;
-  private committedUntil = 0;
   private attempted = 0;
-  private stable = '';
-  private provisional = '';
-  private provisionalEnd = 0;
   private text = '';
   private busy: Promise<void> | null = null;
   private finishing = false;
@@ -98,7 +94,7 @@ export class ProgressiveTranscriber {
 
   get isPartial() { return this.incomplete; }
   private get interval() { return Math.round(this.sampleRate * LIVE_PREVIEW_SECONDS); }
-  private get window() { return Math.round(this.sampleRate * LIVE_WINDOW_SECONDS); }
+  private get refresh() { return Math.round(this.sampleRate * LIVE_REFRESH_SECONDS); }
 
   push(samples: Float32Array) {
     if (this.finishing || this.cancelled) return;
@@ -126,33 +122,20 @@ export class ProgressiveTranscriber {
     if (this.cancelled) throw new DOMException('Cancelled', 'AbortError');
   }
 
-  private publish() {
-    const result = mergeTranscriptOverlap(this.stable, this.provisional);
-    if (result && result !== this.text) { this.text = result; this.notify(result); }
-  }
-
-  private accept(text: string, end: number, commit: boolean) {
-    // Empty responses (for example trailing silence) must not erase recognized speech.
-    if (text.trim()) this.provisional = text.trim();
-    this.provisionalEnd = end;
-    this.publish();
-    if (commit) {
-      this.stable = this.text;
-      this.provisional = '';
-      this.committedUntil = end;
-      this.provisionalEnd = end;
-      this.attempted = end;
-    }
-  }
-
   private partial() {
-    if (this.busy || this.finishing || this.cancelled || this.frames - this.committedUntil < this.interval || this.frames - this.attempted < this.interval) return;
-    const end = Math.min(this.frames, this.committedUntil + this.window);
+    if (this.busy || this.finishing || this.cancelled) return;
+    const needed = this.attempted === 0 ? this.interval : this.refresh;
+    if (this.frames - this.attempted < needed) return;
+    const end = this.frames;
     this.attempted = end;
-    this.busy = this.snapshot(end, true).then(text => {
-      if (!this.cancelled && !this.finishing) this.accept(text, end, end === this.committedUntil + this.window);
+    // Keep all context, including words recognized in earlier previews.
+    // Allow corrections, but never erase visible text on silence or errors.
+    this.busy = this.requestAudio(this.recordingThrough(end), true, this.previewAbort.signal).then(text => {
+      if (!this.cancelled && !this.finishing && text && text !== this.text) {
+        this.text = text;
+        this.notify(text);
+      }
     }, () => {
-      // Retry on the next recorded interval; do not spin on a failed request or skip audio.
       this.attempted = this.frames;
     }).finally(() => { this.busy = null; this.partial(); });
   }
@@ -182,24 +165,23 @@ export class ProgressiveTranscriber {
     }
   }
 
-  private snapshot(end: number, preview: boolean): Promise<string> {
-    const start = Math.max(0, this.committedUntil - Math.round(this.sampleRate * LIVE_OVERLAP_SECONDS));
-    // Do not route a failed preview through the slower final model.
-    return this.requestAudio(this.wav(start, end), preview, this.previewAbort.signal);
-  }
-
-  private wholeRecording(): Blob {
-    // At 16 kHz, even a 60-second recording fits the frontend's 4 MiB proxy.
-    // If the browser supplies a higher sample rate, downsample before uploading.
-    if (this.sampleRate <= 16000) return this.wav(0, this.frames);
-    const all = new Float32Array(this.frames);
+  private recordingThrough(end: number): Blob {
+    // Preserve captured PCM and its native sample rate up to 16 kHz.
+    // At higher rates, downsample the complete prefix before the 4 MiB proxy.
+    if (this.sampleRate <= 16000) return this.wav(0, end);
+    const all = new Float32Array(end);
     let offset = 0;
-    for (const chunk of this.chunks) { all.set(chunk, offset); offset += chunk.length; }
+    for (const chunk of this.chunks) {
+      if (offset >= end) break;
+      const selected = chunk.subarray(0, Math.min(chunk.length, end - offset));
+      all.set(selected, offset);
+      offset += selected.length;
+    }
     const ratio = this.sampleRate / 16000;
-    const count = Math.max(1, Math.floor(this.frames / ratio));
+    const count = Math.max(1, Math.floor(end / ratio));
     const downsampled = new Float32Array(count);
     for (let i = 0; i < count; i++) {
-      const from = Math.floor(i * ratio), to = Math.min(this.frames, Math.floor((i + 1) * ratio));
+      const from = Math.floor(i * ratio), to = Math.min(end, Math.floor((i + 1) * ratio));
       let sum = 0;
       for (let j = from; j < to; j++) sum += all[j];
       downsampled[i] = sum / Math.max(1, to - from);
@@ -212,9 +194,8 @@ export class ProgressiveTranscriber {
     this.checkCancelled();
     this.previewAbort.abort();
     if (!this.frames) throw new Error('Não há áudio na gravação. Tente novamente.');
-    const completeAudio = this.wholeRecording();
-    // Always review the complete recording with Medium, including previously
-    // committed windows. The preview and final services are independent.
+    const completeAudio = this.recordingThrough(this.frames);
+    // Review the same full recording independently with Medium.
     try {
       const revised = await this.requestAudio(completeAudio, false, this.abort.signal);
       if (revised) {
