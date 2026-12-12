@@ -5,9 +5,10 @@ COPY requirements-stt.txt .
 RUN for attempt in 1 2 3; do \
       pip install --retries 5 --timeout 120 -r requirements-stt.txt && exit 0; \
     done; exit 1
-RUN python -c "from faster_whisper import WhisperModel; [WhisperModel(name, device='cpu', compute_type='int8', download_root='/app/models') for name in ['small']]"
+ARG WHISPER_MODEL=small
+RUN python -c "import os; from faster_whisper import WhisperModel; WhisperModel(os.environ['WHISPER_MODEL'], device='cpu', compute_type='int8', download_root='/app/models')"
 COPY stt_service.py .
-ENV STT_SINGLE_MODEL=1 STT_MODEL=small STT_PREVIEW_MODEL=small STT_CPU_THREADS=2
+ENV STT_SINGLE_MODEL=1 STT_MODEL=${WHISPER_MODEL} STT_PREVIEW_MODEL=${WHISPER_MODEL} STT_CPU_THREADS=2
 RUN useradd --create-home --uid 1000 app && chown -R app:app /app
 USER app
 EXPOSE 8002
