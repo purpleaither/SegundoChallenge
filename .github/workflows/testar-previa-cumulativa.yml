@@ -137,11 +137,13 @@ jobs:
               firstTextMs??=ms;lastText=text;updates.push({ms,text});
             },async(blob,signal,preview)=>{
               assert.equal(preview,true,'Only live previews are measured');
-              const b=Buffer.from(await blob.arrayBuffer());
-              const entry={sentMs:Math.round(performance.now()-started),frames:(b.length-44)/2,bytes:b.length};
+              // Register synchronously: blob serialization itself is asynchronous.
+              // Otherwise the harness can mistake a newly scheduled fetch for idle.
+              const entry={sentMs:Math.round(performance.now()-started),frames:(blob.size-44)/2,bytes:blob.size};
               calls.push(entry);pending++;
               const before=performance.now();
               try{
+                const b=Buffer.from(await blob.arrayBuffer());
                 const response=await fetch('http://127.0.0.1:8002/api/stt?preview=true',{method:'POST',headers:{'Content-Type':'audio/wav'},body:b,signal});
                 entry.status=response.status;
                 if(!response.ok)throw Error('HTTP '+response.status);
@@ -160,14 +162,25 @@ jobs:
               }
               const atEnd={ms:Math.round(performance.now()-started),text:lastText};
               const deadline=performance.now()+12000;
-              // Allow only requests already scheduled by the captured audio.
-              while(pending&&performance.now()<deadline)await sleep(100);
-              await sleep(100);
+              // Wait for the entire queue to settle, including a preview scheduled
+              // by the preceding promise's finally handler. Never cancel a live
+              // request just because the PCM feed has completed.
+              let quiet=0,lastCount=-1;
+              while(performance.now()<deadline){
+                const unchanged=lastCount===calls.length;
+                quiet=pending===0&&unchanged?quiet+1:0;
+                lastCount=calls.length;
+                if(quiet>=2)break;
+                await sleep(100);
+              }
+              assert.equal(pending,0,'A real inference exceeded the post-capture drain deadline');
+              assert.ok(quiet>=2,'Preview queue did not settle before the deadline');
+              assert.ok(calls.every(c=>Number.isFinite(c.ms)),'Unfinished request in results');
               if(label==='cumulative'){
                 for(let i=1;i<calls.length;i++)assert.ok(calls[i].frames>calls[i-1].frames,'Each cumulative request must cover a larger complete prefix');
               }
               const row={id:sample.id,bucket:sample.bucket,seconds:sample.seconds,mode:label,reference:sample.reference,atEnd,firstTextMs,lastText,...errors(sample.reference,lastText),calls,updates};
-              console.log(JSON.stringify(row));rows.push(row);
+              console.log(JSON.stringify(row));rows.push(structuredClone(row));
               fs.writeFileSync('evidencias-cumulativa/results.json',JSON.stringify({manifest,rows},null,2));
             }finally{t.cancel();}
           }
