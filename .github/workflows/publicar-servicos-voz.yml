@@ -1,0 +1,71 @@
+name: Publicar serviço de voz corrigido
+on:
+  push:
+    branches: [validar-ditado-inicial-20261212]
+    paths:
+      - .github/workflows/publicar-servicos-voz.yml
+      - deploy/vercel/verify_voice_candidate.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: segundochallenge-services-production
+  cancel-in-progress: false
+jobs:
+  publicar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_SCOPE: tcc-3
+      VERCEL_PROJECT: segundochallenge-services
+      VERCEL_TELEMETRY_DISABLED: '1'
+    steps:
+      - name: Confirmar disponibilidade de acesso à Vercel
+        shell: bash
+        run: |
+          if [[ -z "$VERCEL_TOKEN" ]]; then
+            echo "::error::O secret VERCEL_TOKEN não está configurado neste repositório. Nenhum deploy foi efetuado."
+            exit 1
+          fi
+          echo "Credencial configurada. O valor não será exibido."
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Preparar CLI e vincular exclusivamente o projeto de serviços
+        run: |
+          npm install -g vercel@68.9.0
+          vercel link --project "$VERCEL_PROJECT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes
+          node -e 'const p=require("./.vercel/project.json"); if(p.projectId!=="prj_zHSlKFUqdhm16rbIcoTGRLF2mDJn")throw Error("Projeto incorreto; publicação interrompida.")'
+      - name: Construir candidato de produção sem trocar domínio
+        id: candidato
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp vercel.json "$RUNNER_TEMP/vercel.original.json"
+          trap 'cp "$RUNNER_TEMP/vercel.original.json" vercel.json' EXIT
+          cp deploy/vercel/release-services.json vercel.json
+          url=$(vercel deploy --prod --skip-domain --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes --env STT_MODEL=small --env STT_PREVIEW_MODEL=small --env STT_SINGLE_MODEL=1 --env STT_CPU_THREADS=2)
+          [[ "$url" =~ ^https://[a-zA-Z0-9.-]+\.vercel\.app$ ]] || { echo "::error::URL do candidato inválida."; exit 1; }
+          printf 'url=%s\n' "$url" >> "$GITHUB_OUTPUT"
+          echo "Candidato: $url"
+      - name: Validar inferência e regressão antes de promover
+        env:
+          CANDIDATE_URL: ${{ steps.candidato.outputs.url }}
+        run: python3 deploy/vercel/verify_voice_candidate.py "$CANDIDATE_URL" --protected
+      - name: Promover apenas candidato aprovado
+        env:
+          CANDIDATE_URL: ${{ steps.candidato.outputs.url }}
+        run: vercel promote "$CANDIDATE_URL" --yes --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN"
+      - name: Validar domínio de serviços e frontend público
+        shell: bash
+        run: |
+          python3 deploy/vercel/verify_voice_candidate.py https://segundochallenge-services.vercel.app
+          python3 deploy/vercel/verify_voice_candidate.py https://segundochallenge.vercel.app
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidencias-publicacao-voz
+          path: evidencias-publicacao-voz/
+          if-no-files-found: warn
