@@ -35,6 +35,7 @@ class HTTPFailure(RuntimeError):
 with tempfile.TemporaryDirectory() as tmp:
     def call(path, *, data=None, content_type=None, timeout=180):
         result_path = pathlib.Path(tmp) / "response"
+        header_path = pathlib.Path(tmp) / "headers"
         # Authenticated CLI requests preserve preview protection.
         if args.protected:
             cmd = ["vercel", "curl", path, "--deployment", base, "--scope",
@@ -42,7 +43,7 @@ with tempfile.TemporaryDirectory() as tmp:
         else:
             cmd = ["curl", base + path]
         cmd += ["--silent", "--show-error", "--connect-timeout", "15",
-                "--max-time", str(timeout), "-o", str(result_path), "-w", "%{http_code}"]
+                "--max-time", str(timeout), "-o", str(result_path), "-D", str(header_path), "-w", "%{http_code}"]
         if data is not None:
             input_path = pathlib.Path(tmp) / "request"
             input_path.write_bytes(data)
@@ -50,6 +51,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     "--data-binary", "@" + str(input_path)]
         started = time.monotonic()
         result_path.unlink(missing_ok=True)
+        header_path.unlink(missing_ok=True)
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 30)
         except subprocess.TimeoutExpired:
@@ -57,12 +59,17 @@ with tempfile.TemporaryDirectory() as tmp:
             save()
             raise RuntimeError(f"Timeout em {parsed.hostname}{path}") from None
         elapsed = round(time.monotonic() - started, 3)
-        match = re.search(r"(\\d{3})\\s*$", result.stdout)
-        status = int(match.group(1)) if match else 0
+        match = re.search(r"(\d{3})\s*$", result.stdout)
+        # Read the final response status from actual headers when available.
+        # The authenticated CLI can format its output differently from raw curl.
+        header_statuses = re.findall(r"^HTTP/\S+\s+([1-5]\d{2})(?:\s|$)",
+                                    header_path.read_text(errors="replace") if header_path.exists() else "",
+                                    re.MULTILINE)
+        status = int(header_statuses[-1]) if header_statuses else (int(match.group(1)) if match else 0)
         item = {"path": path, "seconds": elapsed, "http_status": status, "curl_exit": result.returncode}
         report["tests"].append(item)
         save()
-        print(path, "HTTP", status, elapsed, "s", flush=True)
+        print(path, "HTTP", status, elapsed, "s", "curl_exit", result.returncode, flush=True)
         if result.returncode or not 200 <= status < 300:
             # Only report known application error categories; never dump arbitrary
             # upstream details, credentials or full provider/runtime error bodies.

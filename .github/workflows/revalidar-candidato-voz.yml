@@ -1,9 +1,10 @@
 name: Revalidar candidato de voz
 on:
   push:
-    branches: [validar-ditado-inicial-20261212]
+    branches: [revalidar-voz-http-20261212]
     paths:
       - .github/workflows/revalidar-candidato-voz.yml
+      - deploy/vercel/verify_voice_candidate.py
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,7 +19,7 @@ jobs:
       VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
       VERCEL_SCOPE: tcc-3
       VERCEL_TELEMETRY_DISABLED: '1'
-      CANDIDATE_URL: https://segundochallenge-services-dlzm0vpzy-tcc-3.vercel.app
+      CANDIDATE_URL: https://segundochallenge-services-mbs8nco1f-tcc-3.vercel.app
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,6 +31,22 @@ jobs:
           npm install -g vercel@68.9.0
           vercel link --project segundochallenge-services --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes
           node -e 'const p=require("./.vercel/project.json"); if(p.projectId!=="prj_zHSlKFUqdhm16rbIcoTGRLF2mDJn")throw Error("Projeto incorreto.")'
+      - name: Verificar sintaxe e leitura de códigos HTTP
+        shell: bash
+        run: |
+          python3 -m py_compile deploy/vercel/verify_voice_candidate.py
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          source = Path("deploy/vercel/verify_voice_candidate.py").read_text()
+          import ast
+          patterns = [node.args[0].value for node in ast.walk(ast.parse(source))
+                      if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                      and node.func.attr in ("search", "findall")
+                      and isinstance(node.args[0], ast.Constant)]
+          assert re.search(patterns[0], "200").group(1) == "200"
+          assert re.findall(patterns[1], "HTTP/2 200\n", re.MULTILINE) == ["200"]
+          PY
       - name: Confirmar situação do chat na produção atual
         continue-on-error: true
         run: python3 deploy/vercel/verify_voice_candidate.py https://segundochallenge-services.vercel.app --chat-only
@@ -41,9 +58,21 @@ jobs:
         run: |
           python3 deploy/vercel/verify_voice_candidate.py https://segundochallenge-services.vercel.app --voice-only
           python3 deploy/vercel/verify_voice_candidate.py https://segundochallenge.vercel.app --voice-only
+      - name: Verificar ditado real na tela inicial pública
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng ffmpeg
+          espeak-ng -v pt-br -s 145 -w /tmp/ditado-original.wav "Como solicitar a Tarifa Social de Energia? Preciso de informações sobre os benefícios sociais."
+          ffmpeg -y -i /tmp/ditado-original.wav -af apad -t 30 -ac 1 -ar 48000 -c:a pcm_s16le /tmp/ditado-microfone.wav
+          npm install --prefix "$RUNNER_TEMP/browser-test" --no-audit --no-fund playwright@1.56.1
+          "$RUNNER_TEMP/browser-test/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/browser-test/node_modules" node scripts/demo/test-ditado-producao.cjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: evidencias-revalidacao-voz
-          path: evidencias-publicacao-voz/
+          path: |
+            evidencias-publicacao-voz/
+            evidencias-ditado/
           if-no-files-found: warn
