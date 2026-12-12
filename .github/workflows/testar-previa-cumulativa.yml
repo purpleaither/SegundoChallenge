@@ -1,0 +1,203 @@
+name: Comparar prévia cumulativa com janelas usando vozes humanas
+on:
+  push:
+    branches: [experimento-whisper-small-medium]
+    paths:
+      - '.github/workflows/testar-previa-cumulativa.yml'
+      - 'Frontend/lib/server-voice-input.ts'
+      - 'Frontend/app/hooks/use-voice-input.ts'
+      - 'scripts/demo/*cumulative*'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: teste-previa-cumulativa
+  cancel-in-progress: true
+jobs:
+  comparar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      STT_SINGLE_MODEL: '1'
+      STT_MODEL: small
+      STT_PREVIEW_MODEL: small
+      STT_CPU_THREADS: '2'
+      STT_PREVIEW_BEAM_SIZE: '1'
+      STT_HOTWORDS: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verificar roteamento e comportamento cumulativo
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types --test Frontend/lib/deployment-config.test.mjs Frontend/lib/voice-proxy.test.mjs Frontend/lib/server-voice-input.test.mjs
+          mkdir -p evidencias-cumulativa
+          node --experimental-strip-types --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { ProgressiveTranscriber } from './Frontend/lib/server-voice-input.ts';
+          const tick = () => new Promise(r=>setImmediate(r));
+          const calls=[],updates=[];
+          const t=new ProgressiveTranscriber(16000,x=>updates.push(x),async(audio,signal,preview)=>{
+            calls.push({size:audio.size,preview});
+            return ['Meu cadastro está','Meu cadastro está desatualizado','Meu cadastro está desatualizado. Preciso de ajuda.'][calls.length-1];
+          });
+          t.push(new Float32Array(32000));await tick();
+          t.push(new Float32Array(48000));await tick();
+          assert.deepEqual(calls.map(x=>x.size),[64044,160044]);
+          assert.deepEqual(updates,['Meu cadastro está','Meu cadastro está desatualizado']);
+          t.push(new Float32Array(8000));
+          assert.equal(await t.finish(),'Meu cadastro está desatualizado. Preciso de ajuda.');
+          assert.deepEqual(calls,[{size:64044,preview:true},{size:160044,preview:true},{size:176044,preview:false}]);
+          t.cancel();
+          const u=new ProgressiveTranscriber(16000,()=>{},async(a,s,p)=>{if(p)return 'Texto reconhecido';throw Error('Medium unavailable')});
+          u.push(new Float32Array(32000));await tick();
+          assert.equal(await u.finish(),'Texto reconhecido');
+          assert.equal(u.isPartial,true);u.cancel();
+          console.log('PASS: prefixes retain all previous audio, replace text without duplication, final receives full recording, fallback preserves preview.');
+          JS
+      - name: Baixar amostras humanas e preparar reconhecimento real
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          python -m pip install -r rag/requirements-stt.txt httpx pyarrow
+          (cd rag && python -m unittest test_stt_service)
+          python scripts/demo/prepare-fleurs-cumulative.py
+          export STT_MODEL_DIR="$RUNNER_TEMP/whisper-model"
+          echo "STT_MODEL_DIR=$STT_MODEL_DIR" >> "$GITHUB_ENV"
+          python -c "import os; from faster_whisper import WhisperModel; WhisperModel('small',device='cpu',compute_type='int8',download_root=os.environ['STT_MODEL_DIR'])"
+      - name: Executar dois algoritmos com o mesmo Small e medir transcrição durante a fala
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidencias-cumulativa
+          git show 96d51ce1f82a09c58429256cb6ce81d21503b0bc:Frontend/lib/server-voice-input.ts > Frontend/lib/.baseline-preview.ts
+          cd rag
+          python -m uvicorn stt_service:app --host 127.0.0.1 --port 8002 > ../evidencias-cumulativa/stt.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          cd ..
+          for i in $(seq 1 120); do
+            if curl -fsS http://127.0.0.1:8002/api/stt/health | jq -e '.model=="small" and .preview_model=="small"'; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8002/api/stt/health | jq -e '.model=="small" and .preview_model=="small"'
+          node --experimental-strip-types --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import {setTimeout as sleep} from 'node:timers/promises';
+          import {ProgressiveTranscriber as Baseline} from './Frontend/lib/.baseline-preview.ts';
+          import {ProgressiveTranscriber as Cumulative} from './Frontend/lib/server-voice-input.ts';
+          const manifest=JSON.parse(fs.readFileSync('corpus-cumulativo/manifest.json','utf8'));
+          const rows=[];
+          const normalize=x=>x.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu,' ').trim().split(/\s+/).filter(Boolean);
+          const errors=(a,b)=>{
+            const x=normalize(a),y=normalize(b);
+            let d=Array.from({length:y.length+1},(_,i)=>i);
+            for(let i=1;i<=x.length;i++){
+              const n=[i];
+              for(let j=1;j<=y.length;j++)n[j]=Math.min(d[j]+1,n[j-1]+1,d[j-1]+(x[i-1]!==y[j-1]));
+              d=n;
+            }
+            return {errors:d.at(-1),words:x.length};
+          };
+          function readPCM(path){
+            const b=fs.readFileSync(path);
+            assert.equal(b.toString('ascii',0,4),'RIFF');
+            assert.equal(b.toString('ascii',8,12),'WAVE');
+            let p=12,format,data;
+            while(p+8<=b.length){
+              const tag=b.toString('ascii',p,p+4),size=b.readUInt32LE(p+4);
+              if(tag==='fmt ')format=b.subarray(p+8,p+8+size);
+              if(tag==='data'){data=b.subarray(p+8,p+8+size);break;}
+              p+=8+size+(size%2);
+            }
+            assert.equal(format.readUInt16LE(0),1);assert.equal(format.readUInt16LE(2),1);
+            assert.equal(format.readUInt32LE(4),16000);assert.equal(format.readUInt16LE(14),16);
+            const samples=new Float32Array(data.length/2);
+            for(let i=0;i<samples.length;i++)samples[i]=data.readInt16LE(i*2)/32768;
+            return samples;
+          }
+          async function run(Class,label,sample){
+            const samples=readPCM('corpus-cumulativo/'+sample.direct);
+            const audio=new Float32Array(samples.length+32000);audio.set(samples);
+            const calls=[],updates=[];
+            let pending=0,firstTextMs=null,lastText='',started=performance.now();
+            const t=new Class(16000,text=>{
+              const ms=Math.round(performance.now()-started);
+              firstTextMs??=ms;lastText=text;updates.push({ms,text});
+            },async(blob,signal,preview)=>{
+              assert.equal(preview,true,'Only live previews are measured');
+              const b=Buffer.from(await blob.arrayBuffer());
+              const entry={sentMs:Math.round(performance.now()-started),frames:(b.length-44)/2,bytes:b.length};
+              calls.push(entry);pending++;
+              const before=performance.now();
+              try{
+                const response=await fetch('http://127.0.0.1:8002/api/stt?preview=true',{method:'POST',headers:{'Content-Type':'audio/wav'},body:b,signal});
+                entry.status=response.status;
+                if(!response.ok)throw Error('HTTP '+response.status);
+                const result=await response.json();
+                assert.equal(typeof result.text,'string');
+                entry.text=result.text;return result.text;
+              }catch(e){entry.error=String(e);throw e;}
+              finally{pending--;entry.ms=Math.round(performance.now()-before);}
+            });
+            try{
+              // Feed real recorded samples at their natural rate, in identical chunks.
+              const chunk=2048;
+              for(let p=0;p<audio.length;p+=chunk){
+                await sleep(Math.max(0,started+(p+Math.min(chunk,audio.length-p))/16-performance.now()));
+                t.push(audio.subarray(p,Math.min(audio.length,p+chunk)));
+              }
+              const atEnd={ms:Math.round(performance.now()-started),text:lastText};
+              const deadline=performance.now()+12000;
+              // Allow only requests already scheduled by the captured audio.
+              while(pending&&performance.now()<deadline)await sleep(100);
+              await sleep(100);
+              if(label==='cumulative'){
+                for(let i=1;i<calls.length;i++)assert.ok(calls[i].frames>calls[i-1].frames,'Each cumulative request must cover a larger complete prefix');
+              }
+              const row={id:sample.id,bucket:sample.bucket,seconds:sample.seconds,mode:label,reference:sample.reference,atEnd,firstTextMs,lastText,...errors(sample.reference,lastText),calls,updates};
+              console.log(JSON.stringify(row));rows.push(row);
+              fs.writeFileSync('evidencias-cumulativa/results.json',JSON.stringify({manifest,rows},null,2));
+            }finally{t.cancel();}
+          }
+          const warmup=await fetch('http://127.0.0.1:8002/api/stt?preview=true',{method:'POST',headers:{'Content-Type':'audio/wav'},body:fs.readFileSync('corpus-cumulativo/'+manifest.samples[0].direct)});
+          assert.equal(warmup.status,200);await warmup.json();
+          for(let i=0;i<manifest.samples.length;i++){
+            const s=manifest.samples[i];
+            const arms=i%2?[[Cumulative,'cumulative'],[Baseline,'baseline']]:[[Baseline,'baseline'],[Cumulative,'cumulative']];
+            for(const [Class,mode] of arms)await run(Class,mode,s);
+          }
+          const percentile=(a,p)=>{a.sort((x,y)=>x-y);return a[Math.max(0,Math.ceil(a.length*p)-1)]??null};
+          const stats=mode=>{
+            const rr=rows.filter(r=>r.mode===mode);
+            const lat=rr.flatMap(r=>r.calls.filter(c=>c.status===200).map(c=>c.ms));
+            const total=rr.reduce((n,r)=>n+r.words,0);
+            return {samples:rr.length,wer:rr.reduce((n,r)=>n+r.errors,0)/total,wer_at_end:rr.reduce((n,r)=>n+errors(r.reference,r.atEnd.text).errors,0)/total,first_text_p95_ms:percentile(rr.map(r=>r.firstTextMs??Infinity),.95),request_p95_ms:percentile(lat,.95),empty:rr.filter(r=>!r.lastText).length,failures:rr.flatMap(r=>r.calls).filter(c=>c.error).length,requests:rr.flatMap(r=>r.calls).length,uploaded_bytes:rr.flatMap(r=>r.calls).reduce((n,c)=>n+c.bytes,0)};
+          };
+          const baseline=stats('baseline'),cumulative=stats('cumulative');
+          const passed=cumulative.samples===8&&cumulative.empty===0&&cumulative.failures===0&&cumulative.wer<baseline.wer&&cumulative.first_text_p95_ms<=12000;
+          const summary={baseline,cumulative,passed,limitation:'Human read speech replay through actual frontend transcriber and local Small inference; not a physical microphone or Vercel latency test. Final Medium not evaluated here.'};
+          fs.writeFileSync('evidencias-cumulativa/summary.json',JSON.stringify(summary,null,2));
+          console.log(JSON.stringify(summary,null,2));
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'## Comparação de prévia: Small em ambos os braços\n\n```json\n'+JSON.stringify(summary,null,2)+'\n```\n');
+          assert.ok(passed,'A prévia cumulativa precisa reduzir WER e exibir texto em até 12 s, sem falhas.');
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidencias-previa-cumulativa
+          path: |
+            evidencias-cumulativa/
+            corpus-cumulativo/manifest.json
+          if-no-files-found: warn
