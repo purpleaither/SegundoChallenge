@@ -15,6 +15,11 @@ MAX_SECONDS = 60
 MODEL_NAME = os.environ.get('STT_MODEL', 'large-v3-turbo')
 PREVIEW_MODEL_NAME = os.environ.get('STT_PREVIEW_MODEL', 'small')
 SINGLE_MODEL = os.environ.get('STT_SINGLE_MODEL', '0') == '1'
+# Defaults preserve the published Small configuration. Alternatives are opt-in.
+PREVIEW_BEAM = int(os.environ.get('STT_PREVIEW_BEAM_SIZE', '1'))
+if PREVIEW_BEAM not in (1, 3, 5):
+    raise ValueError('STT_PREVIEW_BEAM_SIZE must be 1, 3 or 5')
+HOTWORDS = os.environ.get('STT_HOTWORDS', '').strip() or None
 model = None
 preview_model = None
 lock = threading.Lock()
@@ -88,8 +93,9 @@ def transcribe(data, preview=False):
         selected = select_model(preview)
         # Preview decodes a short rolling window. Avoid repeated beam searches
         # and timestamp generation; the final endpoint retains the original settings.
-        segments, _ = selected.transcribe(audio, language='pt', beam_size=1 if preview else 5,
-            best_of=1 if preview else 5, without_timestamps=preview,
+        segments, _ = selected.transcribe(audio, language='pt', beam_size=PREVIEW_BEAM if preview else 5,
+            best_of=PREVIEW_BEAM if preview else 5, without_timestamps=preview,
+            hotwords=HOTWORDS,
             vad_filter=True, vad_parameters={'min_silence_duration_ms': 500, 'speech_pad_ms': 300},
             condition_on_previous_text=not preview, temperature=0.0)
         text = ' '.join(s.text.strip() for s in segments if s.no_speech_prob < 0.6).strip()
