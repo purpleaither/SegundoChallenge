@@ -1,11 +1,13 @@
 name: Verificar correção de áudio
 on:
   push:
-    branches: [diagnostico-audio-20261212]
+    branches: [diagnostico-audio-20261212, audio-quase-ao-vivo-20261212]
     paths:
       - '.github/workflows/verificar-correcao-audio.yml'
       - 'Frontend/app/api/**'
       - 'Frontend/lib/*voice*'
+      - 'Frontend/lib/progressive-transcription.test.mjs'
+      - 'Frontend/app/hooks/use-voice-input.ts'
       - 'rag/STT*.Dockerfile'
       - 'rag/stt_service.py'
       - 'rag/test_stt_service.py'

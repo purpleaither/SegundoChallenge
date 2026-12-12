@@ -83,9 +83,10 @@ export function useVoiceInput(onTranscript: (text: string) => void) {
           if (current.current !== session) return;
           if (!spoken) { fail('Não consegui ouvir sua fala. Tente gravar novamente.'); return; }
           const result = appendTranscript(draft, spoken);
+          const partial = session.transcriber!.isPartial;
           callback.current(result.text);
           current.current = null; release(session); setStatus('idle');
-          setNotice(result.truncated ? 'Limite de 1.000 caracteres atingido. Revise o texto antes de enviar.' : 'Transcrição pronta. Revise o texto e clique em enviar.');
+          setNotice(result.truncated ? 'Limite de 1.000 caracteres atingido. Revise o texto antes de enviar.' : partial ? 'Transcrição parcial mantida. Revise ou complemente o texto antes de enviar.' : 'Transcrição pronta. Revise o texto e clique em enviar.');
         }).catch(error => fail(error instanceof Error ? error.message : 'Não foi possível finalizar a transcrição. Revise o texto.'));
       };
       capture.port.onmessage = event => {
