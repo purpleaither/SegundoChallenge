@@ -1,0 +1,130 @@
+name: Publicar Whisper isolado sem substituir o chatbot
+on:
+  push:
+    branches: [stt-isolado-20261212]
+    paths:
+      - .github/workflows/publicar-whisper-isolado.yml
+      - deploy/vercel/stt-only.json
+      - deploy/vercel/verify_stt_only.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: segundochallenge-services-production
+  cancel-in-progress: false
+jobs:
+  publicar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_SCOPE: tcc-3
+      VERCEL_TELEMETRY_DISABLED: '1'
+      STT_PROJECT: segundochallenge-stt-live
+      STT_URL_NEW: https://segundochallenge-stt-live.vercel.app
+      FRONTEND_PROJECT: segundochallenge
+      FRONTEND_PROJECT_ID: prj_cfkP2MDpyKW7MpEyZ19dM1311cK7
+      MAIN_SHA: 2a4cc28316a245aef68ff95c970a09fa4eacc209
+      STT_URL_PREVIOUS: https://segundochallenge-services.vercel.app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Preparar ferramentas e confirmar versão do frontend
+        shell: bash
+        run: |
+          test -n "$VERCEL_TOKEN"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$MAIN_SHA"
+          git diff --exit-code "$MAIN_SHA" HEAD -- Frontend rag
+          python3 -m py_compile deploy/vercel/verify_stt_only.py deploy/vercel/verify_voice_candidate.py
+          npm install -g vercel@68.9.0
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng ffmpeg
+          espeak-ng -v pt-br -s 145 -w /tmp/pergunta.wav "Como solicitar a Tarifa Social de Energia?"
+      - name: Publicar somente Whisper em projeto separado
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Reuse the independent project only if its public endpoint already passes.
+          if python3 deploy/vercel/verify_stt_only.py "$STT_URL_NEW" /tmp/pergunta.wav; then
+            echo "Serviço isolado existente já validado."
+            exit 0
+          fi
+          dir="$RUNNER_TEMP/$STT_PROJECT"
+          mkdir -p "$dir/rag"
+          cp rag/STT.vercel.Dockerfile rag/stt_service.py rag/requirements-stt.txt "$dir/rag/"
+          cp deploy/vercel/stt-only.json "$dir/vercel.json"
+          # A conflicting project name must fail safely rather than overwrite it.
+          cd "$dir"
+          vercel project add "$STT_PROJECT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN"
+          vercel link --project "$STT_PROJECT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes
+          node -e 'const p=require("./.vercel/project.json"); if(!p.projectId||[process.env.FRONTEND_PROJECT_ID,"prj_zHSlKFUqdhm16rbIcoTGRLF2mDJn"].includes(p.projectId)) throw Error("Projeto STT não isolado.")'
+          vercel deploy --prod --project "$STT_PROJECT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes
+      - name: Confirmar modelo e velocidade do serviço independente
+        run: python3 deploy/vercel/verify_stt_only.py "$STT_URL_NEW" /tmp/pergunta.wav
+      - name: Construir candidato somente do frontend com novo endereço STT
+        id: frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/frontend-release"
+          mkdir -p "$dir"
+          cp -a Frontend "$dir/"
+          cd "$dir"
+          vercel link --project "$FRONTEND_PROJECT_ID" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes
+          node -e 'const p=require("./.vercel/project.json"); if(p.projectId!==process.env.FRONTEND_PROJECT_ID)throw Error("Projeto incorreto.")'
+          # Record the current production deployment ID, without logging the project configuration.
+          team_id=$(node -p 'require("./.vercel/project.json").orgId')
+          old=$(curl --silent --show-error --fail -H "Authorization: Bearer $VERCEL_TOKEN" "https://api.vercel.com/v9/projects/$FRONTEND_PROJECT_ID?teamId=$team_id" | jq -er '.targets.production.id')
+          [[ "$old" =~ ^dpl_[A-Za-z0-9]+$ ]]
+          printf 'previous=%s\n' "$old" >> "$GITHUB_OUTPUT"
+          url=$(vercel deploy --prod --skip-domain --project "$FRONTEND_PROJECT_ID" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" --yes --env "STT_URL=$STT_URL_NEW" --build-env "STT_URL=$STT_URL_NEW")
+          [[ "$url" =~ ^https://[a-zA-Z0-9.-]+\.vercel\.app$ ]]
+          printf 'url=%s\n' "$url" >> "$GITHUB_OUTPUT"
+          echo "Candidato frontend: $url"
+      - name: Validar Whisper, Piper e chat no candidato do frontend
+        env:
+          CANDIDATE_URL: ${{ steps.frontend.outputs.url }}
+        run: python3 deploy/vercel/verify_voice_candidate.py "$CANDIDATE_URL" --protected
+      - name: Promover somente frontend aprovado e persistir URL de STT
+        env:
+          CANDIDATE_URL: ${{ steps.frontend.outputs.url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$MAIN_SHA"
+          cd "$RUNNER_TEMP/frontend-release"
+          vercel promote "$CANDIDATE_URL" --yes --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN"
+          printf '%s' "$STT_URL_NEW" | vercel env add STT_URL production --force --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN"
+      - name: Confirmar produção com possibilidade de rollback
+        env:
+          PREVIOUS_DEPLOYMENT: ${{ steps.frontend.outputs.previous }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! python3 deploy/vercel/verify_voice_candidate.py https://segundochallenge.vercel.app; then
+            echo "Validação pós-publicação falhou. Restaurando frontend anterior."
+            cd "$RUNNER_TEMP/frontend-release"
+            printf '%s' "$STT_URL_PREVIOUS" | vercel env add STT_URL production --force --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN"
+            vercel rollback "$PREVIOUS_DEPLOYMENT" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN"
+            exit 1
+          fi
+      - name: Verificar texto ao vivo na caixa inicial pública
+        shell: bash
+        run: |
+          espeak-ng -v pt-br -s 145 -w /tmp/ditado-original.wav "Como solicitar a Tarifa Social de Energia? Preciso de informações sobre os benefícios sociais."
+          ffmpeg -y -i /tmp/ditado-original.wav -af apad -t 30 -ac 1 -ar 48000 -c:a pcm_s16le /tmp/ditado-microfone.wav
+          npm install --prefix "$RUNNER_TEMP/browser-test" --no-audit --no-fund playwright@1.56.1
+          "$RUNNER_TEMP/browser-test/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/browser-test/node_modules" node scripts/demo/test-ditado-producao.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidencias-whisper-isolado
+          path: |
+            evidencias-publicacao-voz/
+            evidencias-ditado/
+          if-no-files-found: warn

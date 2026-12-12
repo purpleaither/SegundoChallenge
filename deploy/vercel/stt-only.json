@@ -1,0 +1,17 @@
+{
+  "services": {
+    "stt": {
+      "root": "rag",
+      "runtime": "container",
+      "entrypoint": "STT.vercel.Dockerfile"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/stt(.*)",
+      "destination": {
+        "service": "stt"
+      }
+    }
+  ]
+}
