@@ -24,10 +24,11 @@ export async function proxyVoice(request, kind, upstreamFetch = fetch, env = pro
   const limit = limits[kind];
   if (Number(request.headers.get('content-length')) > limit) return errorResponse('Conteúdo muito grande.', 413);
   try {
-    const { STT_URL, TTS_URL } = deploymentBackends(env);
-    const base = kind === 'stt' ? STT_URL : TTS_URL;
+    const { STT_URL, STT_FINAL_URL, TTS_URL } = deploymentBackends(env);
+    const preview = kind === 'stt' && new URL(request.url).searchParams.get('preview') === 'true';
+    const base = kind === 'stt' ? (preview ? STT_URL : STT_FINAL_URL) : TTS_URL;
     const target = new URL(base + '/api/' + kind);
-    if (kind === 'stt' && new URL(request.url).searchParams.get('preview') === 'true') {
+    if (preview) {
       target.searchParams.set('preview', 'true');
     }
     const body = await request.arrayBuffer();
