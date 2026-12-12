@@ -1,13 +1,16 @@
 name: Verificar correção de áudio
 on:
   push:
-    branches: [diagnostico-audio-20261212, audio-quase-ao-vivo-20261212]
+    branches: [diagnostico-audio-20261212, audio-quase-ao-vivo-20261212, ditado-envio-imediato-20261212]
     paths:
       - '.github/workflows/verificar-correcao-audio.yml'
       - 'Frontend/app/api/**'
       - 'Frontend/lib/*voice*'
       - 'Frontend/lib/progressive-transcription.test.mjs'
       - 'Frontend/app/hooks/use-voice-input.ts'
+      - 'Frontend/app/page.tsx'
+      - 'Frontend/app/components/voice-controls.tsx'
+      - 'scripts/demo/test-live-send.cjs'
       - 'rag/STT*.Dockerfile'
       - 'rag/stt_service.py'
       - 'rag/test_stt_service.py'
@@ -31,6 +34,22 @@ jobs:
       - run: node --test lib/*.test.mjs
       - run: npm run build
       - run: npm run typecheck
+      - name: Validar edição e envio imediato no navegador
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser-test" --no-audit --no-fund playwright@1.56.1
+          "$RUNNER_TEMP/browser-test/node_modules/.bin/playwright" install --with-deps chromium
+          cp -r .next/static .next/standalone/.next/static
+          cp -r public .next/standalone/public
+          HOSTNAME=127.0.0.1 PORT=3100 node .next/standalone/server.js > "$RUNNER_TEMP/frontend.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3100/ -o /dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:3100/ -o /dev/null
+          NODE_PATH="$RUNNER_TEMP/browser-test/node_modules" node ../scripts/demo/test-live-send.cjs
   whisper:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
