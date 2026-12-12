@@ -7,11 +7,12 @@ const defaults = {
 /** Native Services owns /api routing; the standalone frontend uses HTTPS proxies. */
 export function deploymentRewrites(env = process.env) {
   if (env.GUIA_DEPLOYMENT_MODE === 'services') return [];
-  const { BACKEND_URL, STT_URL, TTS_URL } = deploymentBackends(env);
+  const { BACKEND_URL, STT_URL, STT_FINAL_URL, TTS_URL } = deploymentBackends(env);
   // POST /api/stt and /api/tts are handled by same-origin Route Handlers.
   // Use the fallback only after local handlers have been resolved.
   return { fallback: [
     { source: '/api/stt/health', destination: `${STT_URL}/api/stt/health` },
+    { source: '/api/stt/final/health', destination: `${STT_FINAL_URL}/api/stt/health` },
     { source: '/api/tts/health', destination: `${TTS_URL}/api/tts/health` },
     { source: '/api/:path*', destination: `${BACKEND_URL}/api/:path*` },
   ] };
@@ -24,7 +25,7 @@ export function deploymentBackends(env = process.env) {
   if (missing.length) {
     throw new Error(`Configure na Vercel antes do build: ${missing.join(', ')}. Use os endereços HTTPS dos serviços publicados.`);
   }
-  return Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => {
+  const backends = Object.fromEntries(Object.entries({ ...defaults, STT_FINAL_URL: env.STT_URL?.trim() || defaults.STT_URL }).map(([key, fallback]) => {
     let url;
     try { url = new URL(env[key]?.trim() || fallback); } catch {
       throw new Error(`${key} deve ser uma URL válida do serviço.`);
@@ -38,4 +39,5 @@ export function deploymentBackends(env = process.env) {
     }
     return [key, url.toString().replace(/\/$/, '')];
   }));
+  return backends;
 }
