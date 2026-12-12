@@ -53,9 +53,9 @@ export function pcmWav(chunks: Float32Array[], sampleRate: number, frames: numbe
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-// Re-evaluate only the current short window; retain a little previous speech for words
-// spanning its boundary. A preview is provisional until the window is committed.
+// Cumulative previews always reinterpret the recording from its beginning.
 export const LIVE_PREVIEW_SECONDS = 1.6;
+export const LIVE_REFRESH_SECONDS = 2.0;
 export const LIVE_WINDOW_SECONDS = 4.8;
 export const LIVE_OVERLAP_SECONDS = 0.8;
 
@@ -75,16 +75,12 @@ export function mergeTranscriptOverlap(previous: string, current: string): strin
 export class ProgressiveTranscriber {
   private chunks: Float32Array[] = [];
   private frames = 0;
-  private committedUntil = 0;
   private attempted = 0;
-  private stable = '';
-  private provisional = '';
-  private provisionalEnd = 0;
   private text = '';
   private busy: Promise<void> | null = null;
   private finishing = false;
   private cancelled = false;
-  private preferFinalEndpoint = false;
+  private previewAbort = new AbortController();
   private incomplete = false;
   private abort = new AbortController();
   private sampleRate: number;
@@ -98,7 +94,7 @@ export class ProgressiveTranscriber {
 
   get isPartial() { return this.incomplete; }
   private get interval() { return Math.round(this.sampleRate * LIVE_PREVIEW_SECONDS); }
-  private get window() { return Math.round(this.sampleRate * LIVE_WINDOW_SECONDS); }
+  private get refresh() { return Math.round(this.sampleRate * LIVE_REFRESH_SECONDS); }
 
   push(samples: Float32Array) {
     if (this.finishing || this.cancelled) return;
@@ -126,108 +122,125 @@ export class ProgressiveTranscriber {
     if (this.cancelled) throw new DOMException('Cancelled', 'AbortError');
   }
 
-  private publish() {
-    const result = mergeTranscriptOverlap(this.stable, this.provisional);
-    if (result && result !== this.text) { this.text = result; this.notify(result); }
-  }
-
-  private accept(text: string, end: number, commit: boolean) {
-    // Empty responses (for example trailing silence) must not erase recognized speech.
-    if (text.trim()) this.provisional = text.trim();
-    this.provisionalEnd = end;
-    this.publish();
-    if (commit) {
-      this.stable = this.text;
-      this.provisional = '';
-      this.committedUntil = end;
-      this.provisionalEnd = end;
-      this.attempted = end;
-    }
-  }
-
   private partial() {
-    if (this.busy || this.finishing || this.cancelled || this.frames - this.committedUntil < this.interval || this.frames - this.attempted < this.interval) return;
-    const end = Math.min(this.frames, this.committedUntil + this.window);
+    if (this.busy || this.finishing || this.cancelled) return;
+    const needed = this.attempted === 0 ? this.interval : this.refresh;
+    if (this.frames - this.attempted < needed) return;
+    const end = this.frames;
     this.attempted = end;
-    this.busy = this.snapshot(end, true).then(text => {
-      if (!this.cancelled) this.accept(text, end, end === this.committedUntil + this.window);
+    // Keep all context, including words recognized in earlier previews.
+    // Allow corrections, but never erase visible text on silence or errors.
+    this.busy = this.requestAudio(this.recordingThrough(end), true, this.previewAbort.signal).then(text => {
+      if (!this.cancelled && text && text !== this.text) {
+        this.text = text;
+        this.notify(text);
+      }
     }, () => {
-      // Retry on the next recorded interval; do not spin on a failed request or skip audio.
       this.attempted = this.frames;
     }).finally(() => { this.busy = null; this.partial(); });
   }
 
-  private async snapshot(end: number, preview: boolean): Promise<string> {
+  private async requestAudio(audio: Blob, preview: boolean, parent: AbortSignal): Promise<string> {
     this.checkCancelled();
-    const start = Math.max(0, this.committedUntil - Math.round(this.sampleRate * LIVE_OVERLAP_SECONDS));
-    const audio = this.wav(start, end);
-    const call = async (fast: boolean) => {
-      const timeout = new AbortController();
-      const cancel = () => timeout.abort();
-      this.abort.signal.addEventListener('abort', cancel, { once: true });
-      const timer = setTimeout(cancel, fast ? 12_000 : 30_000);
-      try {
-        this.checkCancelled();
-        const text = await this.request(audio, timeout.signal, fast);
-        this.checkCancelled();
-        return text;
-      } catch (error) {
-        this.checkCancelled();
-        if (timeout.signal.aborted) throw new TranscriptionRequestError('A transcrição demorou demais.', 504);
-        throw error;
-      } finally { clearTimeout(timer); this.abort.signal.removeEventListener('abort', cancel); }
-    };
-    const fast = preview && !this.preferFinalEndpoint;
-    try { return await call(fast); }
-    catch (error) {
+    if (parent.aborted) throw new DOMException('Cancelled', 'AbortError');
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    parent.addEventListener('abort', cancel, { once: true });
+    // Keep the Small preview responsive. The final request may include up to 60 s
+    // of speech, so its transport deadline must accommodate the complete audio.
+    const timer = setTimeout(cancel, preview ? 12_000 : 45_000);
+    try {
+      const text = await this.request(audio, controller.signal, preview);
       this.checkCancelled();
-      // Older deployments can fail only when switching to their preview model.
-      // In that case use the same short windows through the working final endpoint.
-      if (fast && error instanceof TranscriptionRequestError && error.status >= 500) {
-        this.preferFinalEndpoint = true;
-        return call(false);
-      }
+      if (controller.signal.aborted) throw new TranscriptionRequestError('A transcrição demorou demais.', 504);
+      return text.trim();
+    } catch (error) {
+      this.checkCancelled();
+      if (parent.aborted) throw new DOMException('Cancelled', 'AbortError');
+      if (controller.signal.aborted) throw new TranscriptionRequestError('A transcrição demorou demais.', 504);
       throw error;
+    } finally {
+      clearTimeout(timer);
+      parent.removeEventListener('abort', cancel);
     }
   }
 
-  private async finishWindow(end: number) {
-    try { return await this.snapshot(end, false); }
-    catch (error) {
-      this.checkCancelled();
-      if (error instanceof TranscriptionRequestError && error.retryable) {
-        await new Promise<void>(resolve => setTimeout(resolve, 750));
-        this.checkCancelled();
-        return this.snapshot(end, false);
-      }
-      throw error;
+  private recordingThrough(end: number): Blob {
+    // Preserve captured PCM and its native sample rate up to 16 kHz.
+    // At higher rates, downsample the complete prefix before the 4 MiB proxy.
+    if (this.sampleRate <= 16000) return this.wav(0, end);
+    const all = new Float32Array(end);
+    let offset = 0;
+    for (const chunk of this.chunks) {
+      if (offset >= end) break;
+      const selected = chunk.subarray(0, Math.min(chunk.length, end - offset));
+      all.set(selected, offset);
+      offset += selected.length;
     }
+    const ratio = this.sampleRate / 16000;
+    const count = Math.max(1, Math.floor(end / ratio));
+    const downsampled = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      const from = Math.floor(i * ratio), to = Math.min(end, Math.floor((i + 1) * ratio));
+      let sum = 0;
+      for (let j = from; j < to; j++) sum += all[j];
+      downsampled[i] = sum / Math.max(1, to - from);
+    }
+    return pcmWav([downsampled], 16000, count);
   }
 
   async finish(): Promise<string> {
     this.finishing = true;
+    this.checkCancelled();
+    // Both endpoints currently share the published Small model. Let an active
+    // preview release its lock before requesting the complete final decode.
     await this.busy;
     this.checkCancelled();
+    this.previewAbort.abort();
     if (!this.frames) throw new Error('Não há áudio na gravação. Tente novamente.');
+    const completeAudio = this.recordingThrough(this.frames);
+    // Review the same full recording with the existing final endpoint.
     try {
-      // Reuse the successful preview if it already covers the entire remaining audio.
-      // Otherwise finalize only the pending windows, never retransmit the whole session.
-      if (this.provisionalEnd === this.frames && this.committedUntil < this.frames && this.provisional) {
-        this.accept(this.provisional, this.frames, true);
-      }
-      while (this.committedUntil < this.frames) {
-        const end = Math.min(this.frames, this.committedUntil + this.window);
-        const text = await this.finishWindow(end);
+      let revised: string;
+      try {
+        revised = await this.requestAudio(completeAudio, false, this.abort.signal);
+      } catch (error) {
         this.checkCancelled();
-        this.accept(text, end, true);
+        if (!(error instanceof TranscriptionRequestError) || error.status !== 429) throw error;
+        // A timed-out preview may still be releasing the server-side model lock.
+        await new Promise<void>(resolve => setTimeout(resolve, 750));
+        this.checkCancelled();
+        revised = await this.requestAudio(completeAudio, false, this.abort.signal);
       }
+      if (revised) {
+        this.text = revised;
+        return revised;
+      }
+      if (!this.text) return '';
     } catch (error) {
       this.checkCancelled();
-      if (!this.text) throw error;
-      this.incomplete = true;
+      if (!this.text) {
+        // Short recordings may not have received a preview. Attempt Small once
+        // rather than lose the recording entirely if the final service fails.
+        try {
+          const fallback = await this.requestAudio(completeAudio, true, this.abort.signal);
+          this.incomplete = true;
+          return fallback;
+        } catch {
+          this.checkCancelled();
+          throw error;
+        }
+      }
     }
+    // A failing or empty final response must never erase visible text.
+    this.incomplete = true;
     return this.text;
   }
 
-  cancel() { this.cancelled = true; this.abort.abort(); this.chunks = []; }
+  cancel() {
+    this.cancelled = true;
+    this.abort.abort();
+    this.previewAbort.abort();
+    this.chunks = [];
+  }
 }
