@@ -21,7 +21,7 @@
     "stt": {
       "root": "rag",
       "runtime": "container",
-      "entrypoint": "STT.Dockerfile"
+      "entrypoint": "STT.vercel.Dockerfile"
     },
     "ollama": {
       "root": "deploy/vercel/ollama",

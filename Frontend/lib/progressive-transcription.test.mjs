@@ -34,3 +34,15 @@ test('worklet mixes channels and flushes the last partial buffer exactly once',(
  const p=new Processor();p.process([[new Float32Array([1,0.5]),new Float32Array([-1,0.5])]]);p.port.onmessage({data:'flush'});
  assert.equal(messages[0].samples.length,2);assert.deepEqual([...messages[0].samples],[0,0.5]);assert.equal(messages[1].type,'flushed');p.process([[new Float32Array([1])]]);assert.equal(messages.length,2);
 });
+
+test('failed progressive preview preserves all recorded frames for the final transcription',async()=>{
+ const requests=[];
+ const p=new ProgressiveTranscriber(16000,()=>{},async(blob,signal,preview)=>{requests.push({size:blob.size,preview});if(preview)throw Error('preview unavailable');return 'Texto final';});
+ p.push(new Float32Array(40000));await tick();
+ p.push(new Float32Array(32000));await tick();
+ assert.equal(requests.length,1);
+ assert.equal(await p.finish(),'Texto final');
+ assert.deepEqual(requests.map(x=>x.preview),[true,false]);
+ assert.ok(requests[1].size>requests[0].size);
+ p.cancel();
+});

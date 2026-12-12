@@ -20,7 +20,13 @@ RUN npm run build
 
 FROM node:24-alpine AS runner
 WORKDIR /app
-ENV NODE_ENV=production \
+ARG BACKEND_URL=http://backend:8000
+ARG TTS_URL=http://tts:8001
+ARG STT_URL=http://stt:8002
+ENV BACKEND_URL=$BACKEND_URL \
+    TTS_URL=$TTS_URL \
+    STT_URL=$STT_URL \
+    NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     HOSTNAME=0.0.0.0 \
     PORT=3000

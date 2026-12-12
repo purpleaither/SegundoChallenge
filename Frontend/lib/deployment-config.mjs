@@ -8,11 +8,13 @@ const defaults = {
 export function deploymentRewrites(env = process.env) {
   if (env.GUIA_DEPLOYMENT_MODE === 'services') return [];
   const { BACKEND_URL, STT_URL, TTS_URL } = deploymentBackends(env);
-  return [
-    { source: '/api/stt/:path*', destination: `${STT_URL}/api/stt/:path*` },
-    { source: '/api/tts/:path*', destination: `${TTS_URL}/api/tts/:path*` },
+  // POST /api/stt and /api/tts are handled by same-origin Route Handlers.
+  // Use the fallback only after local handlers have been resolved.
+  return { fallback: [
+    { source: '/api/stt/health', destination: `${STT_URL}/api/stt/health` },
+    { source: '/api/tts/health', destination: `${TTS_URL}/api/tts/health` },
     { source: '/api/:path*', destination: `${BACKEND_URL}/api/:path*` },
-  ];
+  ] };
 }
 
 /** Resolve server-only proxies; a cloud deployment must never target this computer. */
