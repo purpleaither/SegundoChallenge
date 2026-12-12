@@ -54,6 +54,7 @@ export class ProgressiveTranscriber {
   private text = '';
   private busy: Promise<void> | null = null;
   private finishing = false;
+  private previewFailed = false;
   private cancelled = false;
   private abort = new AbortController();
   private sampleRate: number;
@@ -72,17 +73,18 @@ export class ProgressiveTranscriber {
     this.partial();
   }
   private partial() {
-    if (this.busy || this.finishing || this.cancelled || this.frames < this.sampleRate * 2.5 || this.frames - this.attempted < this.sampleRate * 2) return;
+    if (this.busy || this.finishing || this.cancelled || this.previewFailed || this.frames < this.sampleRate * 2.5 || this.frames - this.attempted < this.sampleRate * 2) return;
     const frames = this.frames; this.attempted = frames;
     this.busy = this.snapshot(frames).then(() => {}, () => {
-      // A failed preview is retried with more context, or reported on finalization.
+      // Preserve the recording and avoid repeatedly invoking a failing preview service.
+      this.previewFailed = true;
     }).finally(() => { this.busy = null; this.partial(); });
   }
   private async snapshot(frames: number, preview = true) {
     const timeout = new AbortController();
     const cancel = () => timeout.abort();
     this.abort.signal.addEventListener('abort', cancel, { once: true });
-    const timer = setTimeout(cancel, 30_000);
+    const timer = setTimeout(cancel, preview ? 20_000 : 55_000);
     try {
       const text = await this.request(pcmWav(this.chunks, this.sampleRate, frames), timeout.signal, preview);
       if (this.cancelled) return;

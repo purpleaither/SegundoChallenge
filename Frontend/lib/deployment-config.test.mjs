@@ -4,11 +4,11 @@ import { deploymentBackends, deploymentRewrites } from './deployment-config.mjs'
 const published = { VERCEL: '1', BACKEND_URL: 'https://api.example.com/', STT_URL: 'https://stt.example.com', TTS_URL: 'https://tts.example.com' };
 test('native Services handles API routing without localhost or external proxies', () => {
   assert.deepEqual(deploymentRewrites({ VERCEL: '1', GUIA_DEPLOYMENT_MODE: 'services' }), []);
-  assert.deepEqual(deploymentRewrites(published), [
-    { source: '/api/stt/:path*', destination: 'https://stt.example.com/api/stt/:path*' },
-    { source: '/api/tts/:path*', destination: 'https://tts.example.com/api/tts/:path*' },
+  assert.deepEqual(deploymentRewrites(published), { fallback: [
+    { source: '/api/stt/health', destination: 'https://stt.example.com/api/stt/health' },
+    { source: '/api/tts/health', destination: 'https://tts.example.com/api/tts/health' },
     { source: '/api/:path*', destination: 'https://api.example.com/api/:path*' },
-  ]);
+  ] });
   assert.throws(() => deploymentRewrites({ VERCEL: '1' }), /BACKEND_URL/);
 });
 test('keeps the existing local Docker/dev defaults', () => {
