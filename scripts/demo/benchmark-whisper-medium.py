@@ -1,6 +1,7 @@
 """Real HTTP inference, normalized WER, cold startup, warm latency and silence."""
 import json
 import math
+import os
 import pathlib
 import re
 import statistics
@@ -16,7 +17,8 @@ out = pathlib.Path(out_file)
 out.parent.mkdir(parents=True,exist_ok=True)
 corpus = pathlib.Path("whisper-corpus")
 manifest = json.loads((corpus/"manifest.json").read_text())
-base = "http://127.0.0.1:8002"
+base = os.environ.get("WHISPER_BENCHMARK_URL", "http://127.0.0.1:8002").rstrip("/")
+assert base in ("http://127.0.0.1:8002", "https://segundochallenge-stt-live.vercel.app", "https://segundochallenge.vercel.app")
 report = {"model":model_name,"rows":[],"passed":False}
 
 def save():
