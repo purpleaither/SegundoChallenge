@@ -7,7 +7,8 @@ export function appendTranscript(draft: string, spoken: string) {
 }
 
 export class TranscriptionRequestError extends Error {
-  constructor(message: string, readonly status: number) { super(message); this.name = 'TranscriptionRequestError'; }
+  readonly status: number;
+  constructor(message: string, status: number) { super(message); this.name = 'TranscriptionRequestError'; this.status = status; }
   get retryable() { return this.status === 0 || this.status === 429 || this.status >= 500; }
 }
 
