@@ -1,0 +1,82 @@
+name: Avaliação RAGAS completa
+
+on:
+  push:
+    branches:
+      - avaliacao-ragas-completa-20261212
+    paths:
+      - '.github/workflows/avaliacao-ragas-completa.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  avaliar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      OLLAMA_URL: http://127.0.0.1:11434
+      OLLAMA_EMBEDDING_MODEL: bge-m3
+      OLLAMA_EVALUATION_MODEL: qwen2.5:3b
+      OLLAMA_EMBED_TIMEOUT: '120'
+      OLLAMA_INGEST_TIMEOUT: '300'
+      VECTOR_DB_PATH: ${{ runner.temp }}/ragas-vetor
+      AVALIACAO_DIR: ${{ runner.temp }}/ragas-completa
+      OLLAMA_NUM_PARALLEL: '1'
+      OLLAMA_MAX_LOADED_MODELS: '1'
+      OLLAMA_CONTEXT_LENGTH: '8192'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Preparar dependências e resultados
+        run: |
+          mkdir -p "$AVALIACAO_DIR/resultados"
+          python -m pip install -r Dados-RAG/RAG/requirements-avaliacao.txt
+          python -m pip freeze > "$AVALIACAO_DIR/dependencias.txt"
+          git rev-parse HEAD > "$AVALIACAO_DIR/commit.txt"
+      - name: Instalar e iniciar Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          sudo systemctl stop ollama || true
+          nohup ollama serve > "$AVALIACAO_DIR/ollama.log" 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags > /dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:11434/api/tags
+          ollama pull bge-m3
+          ollama pull qwen2.5:3b
+          ollama list > "$AVALIACAO_DIR/modelos.txt"
+      - name: Recriar índice com as fontes versionadas
+        run: python -u Dados-RAG/RAG/ingestao.py 2>&1 | tee "$AVALIACAO_DIR/ingestao.log"
+        shell: bash
+      - name: Coletar os 27 casos cadastrados
+        shell: bash
+        run: |
+          python -u Dados-RAG/RAG/avaliar_ragas.py coletar --amostras "$AVALIACAO_DIR/amostras.jsonl" 2>&1 | tee "$AVALIACAO_DIR/coleta.log"
+          python -c 'import json,os,pathlib; rows=[json.loads(s) for s in (pathlib.Path(os.environ["AVALIACAO_DIR"])/"amostras.jsonl").read_text().splitlines() if s.strip()]; assert len(rows)==27 and sum(r["escopo"] for r in rows)==21; print("27 casos coletados; 21 em escopo")'
+      - name: Avaliar com RAGAS e juiz local
+        shell: bash
+        run: |
+          python -u Dados-RAG/RAG/avaliar_ragas.py avaliar --amostras "$AVALIACAO_DIR/amostras.jsonl" --saida "$AVALIACAO_DIR/resultados" --juiz qwen2.5:3b --max-tokens 4096 2>&1 | tee "$AVALIACAO_DIR/avaliacao.log"
+      - name: Registrar resumo
+        if: always()
+        shell: bash
+        run: |
+          if [ -f "$AVALIACAO_DIR/resultados/resumo.json" ]; then
+            echo '### Resultado da avaliação completa' >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~json' >> "$GITHUB_STEP_SUMMARY"
+            cat "$AVALIACAO_DIR/resultados/resumo.json" >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Publicar evidências
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ragas-completa
+          path: ${{ runner.temp }}/ragas-completa
+          if-no-files-found: warn
+          retention-days: 14
