@@ -19,6 +19,10 @@ class SttTests(unittest.TestCase):
         self.previous=stt.model
         self.previous_preview=stt.preview_model
         self.previous_single=stt.SINGLE_MODEL
+        self.previous_model_name=stt.MODEL_NAME
+        self.previous_preview_name=stt.PREVIEW_MODEL_NAME
+        stt.MODEL_NAME='large-v3-turbo'
+        stt.PREVIEW_MODEL_NAME='small'
         stt.SINGLE_MODEL=False
         self.calls=[]
         def transcribe(audio,**kwargs):
@@ -31,6 +35,8 @@ class SttTests(unittest.TestCase):
         stt.model=self.previous
         stt.preview_model=self.previous_preview
         stt.SINGLE_MODEL=self.previous_single
+        stt.MODEL_NAME=self.previous_model_name
+        stt.PREVIEW_MODEL_NAME=self.previous_preview_name
         self.client.close()
     def test_transcription_and_health(self):
         self.assertEqual(self.client.get('/api/stt/health').status_code,200)
@@ -66,6 +72,25 @@ class SttTests(unittest.TestCase):
         with patch.object(stt,'create_model',side_effect=create):
             self.assertEqual(self.client.post('/api/stt?preview=true',content=wav(),headers={'Content-Type':'audio/wav'}).status_code,200)
             self.assertEqual(self.client.get('/api/stt/health').status_code,200)
+
+    def test_single_shared_model_reused_for_preview_and_final(self):
+        stt.SINGLE_MODEL=True
+        stt.MODEL_NAME=stt.PREVIEW_MODEL_NAME='small'
+        stt.model=stt.preview_model=None
+        def transcribe(audio, **kwargs):
+            self.calls.append(kwargs)
+            return iter([SimpleNamespace(text='Tarifa Social de Energia', no_speech_prob=0.1)]), None
+        engine=SimpleNamespace(transcribe=transcribe)
+        with patch.object(stt,'create_model',return_value=engine) as factory:
+            for route in ['/api/stt?preview=true','/api/stt','/api/stt?preview=true','/api/stt']:
+                response=self.client.post(route,content=wav(),headers={'Content-Type':'audio/wav'})
+                self.assertEqual(response.status_code,200)
+                self.assertEqual(response.json()['text'],'Tarifa Social de Energia')
+                self.assertIs(stt.model,engine)
+                self.assertIs(stt.preview_model,engine)
+            factory.assert_called_once_with('small')
+            self.assertEqual([c['beam_size'] for c in self.calls],[3,5,3,5])
+            self.assertEqual(self.client.get('/api/stt/health').json()['model'],'small')
 
     def test_invalid_empty_and_oversize(self):
         for data,mime,status in [(b'x','text/plain',415),(b'','audio/wav',422),(b'x','audio/wav',422),(b'x'*(stt.MAX_BYTES+1),'audio/webm',413)]:

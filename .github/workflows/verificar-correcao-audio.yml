@@ -7,6 +7,9 @@ on:
       - 'Frontend/app/api/**'
       - 'Frontend/lib/*voice*'
       - 'rag/STT*.Dockerfile'
+      - 'rag/stt_service.py'
+      - 'rag/test_stt_service.py'
+      - 'rag/requirements-stt.txt'
   workflow_dispatch:
 permissions:
   contents: read
