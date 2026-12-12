@@ -1,0 +1,88 @@
+name: Validar ditado na tela inicial publicada
+on:
+  push:
+    branches: [validar-ditado-inicial-20261212]
+    paths:
+      - .github/workflows/validar-ditado-inicial.yml
+      - scripts/demo/test-ditado-producao.cjs
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  endpoints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verificar modelo e inferência real em produção
+        shell: bash
+        run: |
+          mkdir -p evidencias-endpoints
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng
+          espeak-ng -v pt-br -s 145 -w /tmp/pergunta.wav "Como solicitar a Tarifa Social de Energia?"
+          out=evidencias-endpoints
+          for host in segundochallenge.vercel.app segundochallenge-services.vercel.app; do
+            for kind in health preview final; do
+              prefix="$out/$host-$kind"
+              path=/api/stt
+              opts=()
+              if [[ "$kind" == health ]]; then
+                path=/api/stt/health
+              else
+                opts=(-X POST -H 'Content-Type: audio/wav' --data-binary @/tmp/pergunta.wav)
+                [[ "$kind" != preview ]] || path='/api/stt?preview=true'
+              fi
+              result=$(curl -sS --connect-timeout 10 --max-time 65 -D "$prefix.headers" -o "$prefix.json" -w '%{http_code},%{time_total}' "${opts[@]}" "https://$host$path") || true
+              echo "$host $kind $result" | tee -a "$out/status.txt"
+              head -c 1000 "$prefix.json" || true
+              echo
+              grep -i '^location:' "$prefix.headers" || true
+            done
+          done
+          python - <<'PY'
+          import json, pathlib
+          out=pathlib.Path("evidencias-endpoints")
+          rows=[s.split() for s in (out/"status.txt").read_text().splitlines()]
+          failures=[]
+          for host,kind,result in rows:
+              status,elapsed=result.split(",")
+              if status!="200": failures.append(f"{host} {kind} HTTP {status}")
+              elif kind=="health":
+                  body=json.loads((out/f"{host}-{kind}.json").read_text())
+                  print(host,"model",body.get("model"),"preview_model",body.get("preview_model"))
+                  if body.get("model")!=body.get("preview_model"): failures.append(f"{host}: modelos distintos em produção")
+              elif kind=="preview" and float(elapsed)>6:
+                  failures.append(f"{host}: preview acima de 6s")
+              elif kind!="health":
+                  body=json.loads((out/f"{host}-{kind}.json").read_text())
+                  if not body.get("text","").strip(): failures.append(f"{host} {kind}: transcrição vazia")
+          if failures: raise SystemExit("\n".join(failures))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: endpoints-ditado-real
+          path: evidencias-endpoints/
+  navegador:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Preparar microfone sintético com fala em português
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng ffmpeg
+          espeak-ng -v pt-br -s 145 -w /tmp/ditado-original.wav "Como solicitar a Tarifa Social de Energia? Preciso de informações sobre os benefícios sociais."
+          ffmpeg -y -i /tmp/ditado-original.wav -af apad -t 30 -ac 1 -ar 48000 -c:a pcm_s16le /tmp/ditado-microfone.wav
+          npm install --prefix "$RUNNER_TEMP/browser-test" --no-audit --no-fund playwright@1.56.1
+          "$RUNNER_TEMP/browser-test/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Confirmar texto visível antes de parar a gravação
+        run: NODE_PATH="$RUNNER_TEMP/browser-test/node_modules" node scripts/demo/test-ditado-producao.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tela-inicial-ditado-real
+          path: evidencias-ditado/
