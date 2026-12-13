@@ -174,7 +174,8 @@ def compare_row(state, metrics, expected, forced):
     offered = sorted(set(x.get("nome_programa", "") for x in analysis
                          if x.get("status_elegibilidade") != "inelegivel" and x.get("nome_programa")))
     retrieved = {norm(x) for x in docs}
-    supported = [x for x in offered if norm(x) in catalog and norm(x) in retrieved]
+    official_retrieved = catalog & retrieved
+    supported = [name for name in offered if norm(name.strip()) in official_retrieved]
     def hits(names):
         return sum(any(norm(x) in norm(y) for y in names) for x in expected)
     answer = state.get("resposta_final") or ""

@@ -1,4 +1,25 @@
-from scripts.validacao.avaliar_ia import comparison_report
+from scripts.validacao.avaliar_ia import compare_row, comparison_report
+
+
+def test_offered_program_with_trailing_space_matches_the_official_document():
+    official = "Benefício de Prestação Continuada (BPC)"
+    unsupported = f"{official} Complementar"
+    state = {
+        "documentos_encontrados": [f"Programa oficial: {official}"],
+        "analise_elegibilidade": {
+            "programas_avaliados": [
+                {"nome_programa": f"{official} "},
+                {"nome_programa": unsupported},
+            ],
+        },
+    }
+    metrics = {"actual_pattern": "rewoo", "degraded": False, "status": "sucesso"}
+
+    row = compare_row(state, metrics, [official], "rewoo")
+
+    assert f"{official} " in row["offered"]
+    assert row["unsupported_structured"] == [unsupported]
+    assert row["recommendation_recall"] == 1
 
 
 def test_rewoo_selection_survives_a_later_solver_failure():
