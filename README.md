@@ -22,6 +22,7 @@ Assistente virtual informativo e multimodal (texto, voz e Libras) desenvolvido p
 11. [Principais Endpoints da API](#principais-endpoints-da-api)
 12. [Estrutura do Repositório](#estrutura-do-repositório)
 13. [Testes Automatizados](#testes-automatizados)
+    - [Resultados da validação de governança](#resultados-da-validação-de-governança)
 14. [Solução de Problemas Comuns](#solução-de-problemas-comuns)
 15. [Privacidade (LGPD) e Limitações Conhecidas](#privacidade-lgpd-e-limitações-conhecidas)
 16. [Documentação Complementar](#documentação-complementar)
@@ -567,6 +568,34 @@ node --experimental-strip-types --test lib/*.test.mjs
 .\.venv-tts\Scripts\python.exe -m pip install httpx; .\.venv-tts\Scripts\python.exe -m unittest test_tts_service.py
 .\.venv-stt\Scripts\python.exe -m pip install httpx; .\.venv-stt\Scripts\python.exe -m unittest test_stt_service.py
 ```
+
+### Resultados da validação de governança
+
+Resultados verificados em **13/12/2026** na branch `validacao-governanca-ia-20261212`. As suítes do GitHub Actions usam casos sintéticos e serviços de teste isolados. Os artefatos registram os relatórios e a metodologia de cada execução.
+
+| Suíte | Resultado confirmado | Evidência |
+| --- | --- | --- |
+| Segurança adversarial | **12/12 casos aprovados**, sendo 11 com inferência real e um com decisão determinística. Também passaram 4 testes de regras determinísticas e 48 regressões da suíte com mocks. | [Relatório e XML](https://github.com/purpleaither/SegundoChallenge/actions/runs/49051181268/artifacts/16650847848) |
+| Segurança web | **22/22 verificações HTTP aprovadas**. O ZAP Baseline registrou 0 alertas altos ou críticos, 2 médios, 4 baixos e 5 informativos. O Gitleaks registrou 0 achados. | [ZAP HTML e JSON, verificações HTTP e Gitleaks](https://github.com/purpleaither/SegundoChallenge/actions/runs/49051181268/artifacts/16649008824) |
+| Acessibilidade e voz | **60/60 verificações automatizadas aprovadas** em Chromium, Firefox e WebKit, em desktop e mobile. Passaram também **23/23 regressões de voz**, incluindo a prévia cumulativa de um segundo. | [Playwright, axe-core e XML de voz](https://github.com/purpleaither/SegundoChallenge/actions/runs/49051181268/artifacts/16649328847) |
+| Drift e observabilidade | **19/19 testes aprovados**. A simulação detectou alterações relevantes, registrou amostras insuficientes e gerou zero alertas no cenário estável. A reindexação descartável foi seguida de reavaliação. | [Log e XML](https://github.com/purpleaither/SegundoChallenge/actions/runs/49051181268/artifacts/16649388323) |
+| Comparação de agentes | **12/12 casos aprovados no reteste**, com **3/3 acertos na seleção automática** e **9/9 casos com padrão forçado concluídos**. A avaliação RAGAS do reteste estava em andamento na checagem. | [Relatório de roteamento](https://github.com/purpleaither/SegundoChallenge/actions/runs/49065785187/artifacts/16655733068) |
+
+A auditoria de XSS foi passiva. A compatibilidade com leitores de tela e a qualidade da tradução em Libras exigem avaliação humana. Os cenários simulados de drift demonstram o comportamento das regras em teste. [Escopo da validação](https://github.com/purpleaither/SegundoChallenge/actions/runs/49051181268)
+
+#### Comparação Padrão, ReWOO e Reflexion
+
+| Padrão forçado | Casos concluídos | Latência P50 | Latência P95 | Tokens registrados |
+| --- | ---: | ---: | ---: | ---: |
+| Padrão | 3/3 | 8,65 s | 9,91 s | 32.733 |
+| ReWOO | 3/3 | 13,86 s | 32,96 s | 45.400 |
+| Reflexion | 3/3 | 11,10 s | 19,13 s | 59.939 |
+
+Latência e tokens referem-se aos três casos concluídos de cada padrão forçado no reteste. O tamanho da amostra limita a generalização dos valores de latência e roteamento. [Métricas do reteste](https://github.com/purpleaither/SegundoChallenge/actions/runs/49065785187/artifacts/16655733068)
+
+Na última avaliação RAGAS concluída, o juiz avaliou **11 respostas reais**. A fidelidade média foi **0,385**, abaixo da meta de **0,90**. O relatório registrou **0,758** de precisão do contexto, **0,879** de recall do contexto e **0,811** de uso do contexto. Um caso com ReWOO forçado entrou em modo degradado após erros do provedor e ficou fora dessa avaliação. O juiz recuperou dois erros HTTP 503 e concluiu as métricas das 11 respostas. [Relatório RAGAS concluído](https://github.com/purpleaither/SegundoChallenge/actions/runs/49063375986/artifacts/16655129944)
+
+No reteste, o RAGAS calcula a fidelidade com as evidências oficiais enviadas aos agentes que redigem a resposta. A precisão e o recall continuam usando a lista de documentos recuperados. [Execução #49065785187](https://github.com/purpleaither/SegundoChallenge/actions/runs/49065785187)
 
 ---
 
