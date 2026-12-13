@@ -107,7 +107,7 @@ jobs:
           git archive HEAD | tar -x -C "$source"
           code=0
           docker run --rm --network none -v "$source:/repo:ro" -v "$PWD/$EVIDENCE_DIR:/reports" zricethezav/gitleaks:v8.28.0 \
-            dir /repo --redact=100 --no-banner --report-format json --report-path /reports/gitleaks.json || code=$?
+            dir /repo --config /repo/.gitleaks.toml --redact=100 --no-banner --report-format json --report-path /reports/gitleaks.json || code=$?
           printf '%s\n' "$code" > "$EVIDENCE_DIR/gitleaks.exit"
           exit "$code"
       - name: Resumir resultados

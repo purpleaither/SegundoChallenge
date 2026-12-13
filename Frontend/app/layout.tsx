@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { headers } from "next/headers";
 import VLibrasWidget from "./components/vlibras-widget";
 import AccessibilityTools from "./components/accessibility-tools";
 import "./globals.css";
@@ -14,17 +15,18 @@ export const viewport: Viewport = {
   themeColor: "#0c3f96",
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  const nonce = (await headers()).get("x-nonce") ?? undefined;
   return (
     <html lang="pt-BR">
       <body>
         {children}
         <AccessibilityTools />
-        <VLibrasWidget />
+        <VLibrasWidget nonce={nonce} />
       </body>
     </html>
   );

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -50,6 +50,7 @@ from RAG.rag import (
 AUDIO_LIMIT_DB = Path(
     os.environ.get("AUDIO_LIMIT_DB", PROJECT_ROOT / "Back-end" / "data" / "audio_limits.sqlite3")
 )
+API_DOCS_ENABLED = os.getenv("GUIA_API_DOCS", "").strip().lower() in {"1", "true"}
 AUDIO_LIMIT = 10
 AUDIO_RESET_PERIOD = timedelta(hours=24)
 
@@ -348,6 +349,7 @@ app = FastAPI(
     description="Consulta informações institucionais revisadas sobre benefícios.",
     version="0.1.0",
     lifespan=lifespan,
+    openapi_url="/openapi.json" if API_DOCS_ENABLED else None,
 )
 
 app.add_middleware(
@@ -357,6 +359,18 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],
 )
+@app.middleware("http")
+async def set_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), geolocation=(), microphone=()"
+    if not (API_DOCS_ENABLED and request.url.path in {"/docs", "/docs/oauth2-redirect", "/redoc"}):
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    return response
+
+
 install_observability(app, component="Back-end.http")
 
 

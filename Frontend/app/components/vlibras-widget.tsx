@@ -4,7 +4,7 @@ import { useEffect } from "react";
 import Script from "next/script";
 
 // The official launcher lives in a shadow root, so page styles do not reach it.
-export default function VLibrasWidget() {
+export default function VLibrasWidget({ nonce }: { nonce?: string }) {
   useEffect(() => {
     function styleLauncher() {
       const shadow = document.getElementById(
@@ -46,6 +46,7 @@ export default function VLibrasWidget() {
       id="vlibras-widget"
       src="https://vlibras.gov.br/app/vlibras-plugin.js"
       strategy="afterInteractive"
+      nonce={nonce}
     />
   );
 }

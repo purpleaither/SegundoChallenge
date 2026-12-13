@@ -43,8 +43,9 @@ Versão em ambiente (.venv):
 .\.venv\Scripts\python.exe -m uvicorn main:app --reload --app-dir .\Back-end
 ```
 
-A API fica em `http://127.0.0.1:8000`; a documentação interativa do FastAPI
-fica em `http://127.0.0.1:8000/docs`.
+A API fica em `http://127.0.0.1:8000`. Para habilitar o Swagger, o ReDoc e o
+esquema OpenAPI em desenvolvimento local, inicie o servidor com
+`GUIA_API_DOCS=1` no ambiente. O Swagger fica em `http://127.0.0.1:8000/docs`.
 
 ## Endpoints
 

@@ -10,7 +10,7 @@ chmod 0777 "$scratch"
 status=0
 for target in frontend backend; do
   url=http://127.0.0.1:3100/
-  if [[ "$target" == backend ]]; then url=http://127.0.0.1:3101/docs; fi
+  if [[ "$target" == backend ]]; then url=http://127.0.0.1:3101/api/health; fi
   code=0
   docker run --rm --network host --volume "$scratch:/zap/wrk:rw" "$image" \
     zap-baseline.py -t "$url" -m 1 -T 5 \

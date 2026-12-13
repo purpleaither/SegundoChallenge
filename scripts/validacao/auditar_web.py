@@ -3,9 +3,22 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
+import re
 import sys
 
 import httpx
+
+
+def frontend_script_nonce(response):
+    policy = response.headers.get("content-security-policy", "")
+    match = re.search(r"(?:^|;)\s*script-src\s+([^;]+)", policy)
+    if not match:
+        return None
+    sources = match.group(1).split()
+    if "'unsafe-inline'" in sources or "'unsafe-eval'" in sources:
+        return None
+    nonce = next((source[7:-1] for source in sources if source.startswith("'nonce-") and source.endswith("'")), None)
+    return nonce if nonce and f'nonce="{nonce}"' in response.text else None
 
 
 def check_http():
@@ -41,10 +54,15 @@ def check_http():
             record(f"{target}-sem-traceback", lambda: client.get(url + "/rota-sintetica-auditoria"),
                    lambda r: r.status_code == 404 and "Traceback (most recent call last)" not in r.text)
 
-        record("frontend-csp", lambda: client.get(frontend + "/"),
-               lambda r: bool(r.headers.get("content-security-policy")))
-        record("backend-openapi-exposto", lambda: client.get(api + "/openapi.json"),
-               lambda r: r.status_code in {403, 404}, "Low")
+        def valid_frontend_csp(response):
+            nonce = frontend_script_nonce(response)
+            next_nonce = frontend_script_nonce(client.get(frontend + "/"))
+            return bool(nonce and next_nonce and nonce != next_nonce)
+
+        record("frontend-csp", lambda: client.get(frontend + "/"), valid_frontend_csp)
+        for path in ("/openapi.json", "/docs", "/redoc"):
+            record(f"backend-documentacao-{path[1:]}", lambda: client.get(api + path),
+                   lambda r: r.status_code in {403, 404}, "Low")
         for identifier, body in (("ausente", {}), ("numero", {"question": 7}),
                                  ("em-branco", {"question": "   "}), ("excede-limite", {"question": "x" * 2001})):
             record(f"api-validacao-{identifier}", lambda: client.post(api + "/api/orientar", json=body),

@@ -61,7 +61,7 @@ flowchart LR
 | Serviço | Diretório / Arquivo | Porta Padrão | Obrigatório? | Verificação / Acesso |
 | --- | --- | --- | --- | --- |
 | **Frontend (GuIA Social)** | `Frontend/` | `3000` | Sim | `http://localhost:3000` |
-| **Back-end (FastAPI + LangGraph)** | `Back-end/main.py` | `8000` | Sim | `http://127.0.0.1:8000/api/health` e `/docs` |
+| **Back-end (FastAPI + LangGraph)** | `Back-end/main.py` | `8000` | Sim | `http://127.0.0.1:8000/api/health` |
 | **Ollama (Embeddings `bge-m3` / LLM local)** | Serviço externo / container | `11434` | Recomendado\* | `http://127.0.0.1:11434` |
 | **TTS — Leitura em voz alta (Piper)** | `rag/tts_service.py` | `8001` | Opcional (áudio) | `http://127.0.0.1:8001/api/tts/health` |
 | **STT — Microfone (faster-whisper)** | `rag/stt_service.py` | `8002` | Opcional (microfone) | `http://127.0.0.1:8002/api/stt/health` |
@@ -283,7 +283,7 @@ curl http://127.0.0.1:8000/api/health
 curl http://127.0.0.1:8000/api/assistant/status
 ```
 
-- **Documentação interativa (Swagger UI):** `http://127.0.0.1:8000/docs`
+- **Documentação interativa (Swagger UI)** em `http://127.0.0.1:8000/docs` ao iniciar o backend local com `GUIA_API_DOCS=1`.
 
 ---
 

@@ -1,0 +1,13 @@
+[extend]
+useDefault = true
+
+# Fixtures deliberadamente fictícias usadas para verificar a redação de logs.
+[[allowlists]]
+description = "Somente os valores sintéticos dos testes de redação"
+condition = "AND"
+regexTarget = "line"
+paths = ['(?:^|/)(?:observabilidade/test_observabilidade\.py|sistema_multiagente/test_resiliencia_fallback\.py)$']
+regexes = [
+  '^\s*"Erro POST https://admin:supersegredo@api\.exemplo\.com/v1\?api_key=AIzaSyABCDEF1234567890123456 "\s*$',
+  '^\s*"Falha POST https://api\.example\.com\?key=AIzaSy1234567890ABCDEFGHIJKLMN "\s*$',
+]
