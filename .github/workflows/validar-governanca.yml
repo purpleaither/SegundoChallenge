@@ -194,7 +194,7 @@ jobs:
   comparacao-agentes:
     if: github.ref == 'refs/heads/validacao-governanca-ia-20261212'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 140
     env:
       EVIDENCE_DIR: evidencias-governanca/agentes
     steps:
@@ -248,7 +248,7 @@ jobs:
           path: ${{ env.EVIDENCE_DIR }}/report.json
       - name: Aplicar RAGAS às respostas do grafo
         if: success() || failure()
-        timeout-minutes: 55
+        timeout-minutes: 115
         env:
           RAGAS_JUDGE_MODE: ${{ inputs.juiz_ragas }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}

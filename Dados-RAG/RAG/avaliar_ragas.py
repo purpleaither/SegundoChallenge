@@ -235,9 +235,9 @@ async def evaluate(args: argparse.Namespace) -> None:
     args.saida.mkdir(parents=True, exist_ok=True)
     metric_names = [
         "faithfulness",
-        "context_utilization",
-        "context_precision",
         "context_recall",
+        "context_precision",
+        "context_utilization",
     ]
     results: list[dict[str, Any]] = []
     base_url = os.getenv("RAGAS_BASE_URL") or f"{rag.OLLAMA_URL}/v1"
@@ -297,7 +297,8 @@ async def evaluate(args: argparse.Namespace) -> None:
             "request": [schedule.before_request],
             "response": [schedule.after_response],
         }),
-        timeout=110 if local else 45,
+        # O juiz local roda em CPU e pode demorar mais para gerar o JSON de fidelidade.
+        timeout=httpx.Timeout(45, read=240 if local else 45),
         max_retries=1 if gemini else 0,
     ) as client:
         judge = llm_factory(
@@ -323,16 +324,16 @@ async def evaluate(args: argparse.Namespace) -> None:
 
         metrics = {
             "faithfulness": Faithfulness(llm=judge),
-            "context_utilization": ContextUtilization(llm=judge),
-            "context_precision": ContextPrecision(llm=judge),
             "context_recall": ContextRecall(llm=judge),
+            "context_precision": ContextPrecision(llm=judge),
+            "context_utilization": ContextUtilization(llm=judge),
         }
         for sample in samples:
             row = dict(sample, modelo_juiz=args.juiz, erros={}, max_tokens_por_metrica={})
             row.update({name: None for name in metric_names})
             results.append(row)
         checkpoint()
-        # Meça fidelidade em todos os casos antes de gastar o orçamento nas outras métricas.
+        # Priorize fidelidade, recall e precisão antes da métrica complementar de uso.
         for name, metric in metrics.items():
             for sample, row in zip(samples, results, strict=True):
                 if not sample["escopo"]:
@@ -359,7 +360,14 @@ async def evaluate(args: argparse.Namespace) -> None:
                         reference=inputs.get("reference", ""),
                     )
 
-                    async with asyncio.timeout(150 if gemini or local else 75):
+                    # Precisão e uso podem fazer uma chamada por documento. O
+                    # limite da métrica precisa acomodar essas chamadas em série.
+                    metric_timeout = 150 if gemini else 75
+                    if local:
+                        metric_timeout = 360
+                        if name in {"context_precision", "context_utilization"}:
+                            metric_timeout = max(metric_timeout, 30 * len(sample_obj.retrieved_contexts))
+                    async with asyncio.timeout(metric_timeout):
                         if hasattr(metric, "single_turn_ascore"):
                             result_metric = await metric.single_turn_ascore(sample_obj)
                         elif hasattr(metric, "ascore"):

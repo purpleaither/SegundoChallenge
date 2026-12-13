@@ -18,7 +18,9 @@ elif [[ -z "${RAGAS_API_KEY:-}" && -n "${GEMINI_API_KEY:-${GOOGLE_API_KEY:-}}" ]
 else
   judge=${RAGAS_JUDGE_MODEL:-qwen2.5:3b}
 fi
+evaluation_timeout=48m
 if [[ -z "${RAGAS_API_KEY:-}" ]]; then
+  evaluation_timeout=105m
   docker exec guia-qa-ollama ollama stop "${OLLAMA_EMBEDDING_MODEL:-bge-m3}"
   docker exec guia-qa-ollama ollama pull "$judge"
   curl -fsS "${OLLAMA_URL:?}/api/tags" | jq -er --arg model "$judge" \
@@ -30,7 +32,7 @@ if [[ -z "${RAGAS_API_KEY:-}" ]]; then
   judge=guia-ragas-judge
 fi
 set +e
-RAGAS_REDACT_ERRORS=1 timeout --kill-after=10s 48m python Dados-RAG/RAG/avaliar_ragas.py avaliar \
+RAGAS_REDACT_ERRORS=1 timeout --kill-after=10s "$evaluation_timeout" python Dados-RAG/RAG/avaliar_ragas.py avaliar \
   --amostras "$samples" --saida "$scratch" --juiz "$judge" --progresso "$output/ragas-progress.json"
 status=$?
 set -e
