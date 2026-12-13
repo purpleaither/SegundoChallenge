@@ -1,0 +1,192 @@
+name: Comparar latência da prévia cumulativa de 1 segundo
+on:
+  push:
+    branches: [otimizar-latencia-cumulativa-20261212]
+    paths:
+      - '.github/workflows/testar-latencia-cumulativa.yml'
+      - 'Frontend/lib/server-voice-input.ts'
+      - 'Frontend/app/hooks/use-voice-input.ts'
+      - 'scripts/demo/*cumulative*'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: teste-latencia-cumulativa
+  cancel-in-progress: true
+jobs:
+  comparar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      STT_SINGLE_MODEL: '1'
+      STT_MODEL: small
+      STT_PREVIEW_MODEL: small
+      STT_CPU_THREADS: '2'
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verificar roteamento e comportamento cumulativo
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types --test Frontend/lib/deployment-config.test.mjs Frontend/lib/voice-proxy.test.mjs Frontend/lib/server-voice-input.test.mjs
+          node --experimental-strip-types --test Frontend/lib/progressive-transcription.test.mjs
+      - name: Baixar amostras humanas e preparar reconhecimento real
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          python -m pip install -r rag/requirements-stt.txt httpx pyarrow
+          (cd rag && python -m unittest test_stt_service)
+          python scripts/demo/prepare-fleurs-cumulative.py
+          export STT_MODEL_DIR="$RUNNER_TEMP/whisper-model"
+          echo "STT_MODEL_DIR=$STT_MODEL_DIR" >> "$GITHUB_ENV"
+          python -c "import os; from faster_whisper import WhisperModel; WhisperModel('small',device='cpu',compute_type='int8',download_root=os.environ['STT_MODEL_DIR'])"
+      - name: Executar dois algoritmos com o mesmo Small e medir transcrição durante a fala
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidencias-cumulativa
+          git show 58f1e0d166839ec73c07d2b399d584a9c0acf2a5:Frontend/lib/server-voice-input.ts > Frontend/lib/.baseline-preview.ts
+          cd rag
+          python -m uvicorn stt_service:app --host 127.0.0.1 --port 8002 > ../evidencias-cumulativa/stt.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          cd ..
+          for i in $(seq 1 120); do
+            if curl -fsS http://127.0.0.1:8002/api/stt/health | jq -e '.model=="small" and .preview_model=="small"'; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8002/api/stt/health | jq -e '.model=="small" and .preview_model=="small"'
+          node --experimental-strip-types --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import {setTimeout as sleep} from 'node:timers/promises';
+          import {ProgressiveTranscriber as Baseline} from './Frontend/lib/.baseline-preview.ts';
+          import {ProgressiveTranscriber as Cumulative} from './Frontend/lib/server-voice-input.ts';
+          const manifest=JSON.parse(fs.readFileSync('corpus-cumulativo/manifest.json','utf8'));
+          const rows=[];
+          const normalize=x=>x.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu,' ').trim().split(/\s+/).filter(Boolean);
+          const errors=(a,b)=>{
+            const x=normalize(a),y=normalize(b);
+            let d=Array.from({length:y.length+1},(_,i)=>i);
+            for(let i=1;i<=x.length;i++){
+              const n=[i];
+              for(let j=1;j<=y.length;j++)n[j]=Math.min(d[j]+1,n[j-1]+1,d[j-1]+(x[i-1]!==y[j-1]));
+              d=n;
+            }
+            return {errors:d.at(-1),words:x.length};
+          };
+          function readPCM(path){
+            const b=fs.readFileSync(path);
+            assert.equal(b.toString('ascii',0,4),'RIFF');
+            assert.equal(b.toString('ascii',8,12),'WAVE');
+            let p=12,format,data;
+            while(p+8<=b.length){
+              const tag=b.toString('ascii',p,p+4),size=b.readUInt32LE(p+4);
+              if(tag==='fmt ')format=b.subarray(p+8,p+8+size);
+              if(tag==='data'){data=b.subarray(p+8,p+8+size);break;}
+              p+=8+size+(size%2);
+            }
+            assert.equal(format.readUInt16LE(0),1);assert.equal(format.readUInt16LE(2),1);
+            assert.equal(format.readUInt32LE(4),16000);assert.equal(format.readUInt16LE(14),16);
+            const samples=new Float32Array(data.length/2);
+            for(let i=0;i<samples.length;i++)samples[i]=data.readInt16LE(i*2)/32768;
+            return samples;
+          }
+          async function run(Class,label,sample){
+            const samples=readPCM('corpus-cumulativo/'+sample.direct);
+            const audio=new Float32Array(samples.length+32000);audio.set(samples);
+            const calls=[],updates=[];
+            let pending=0,firstTextMs=null,lastText='',started=performance.now();
+            const t=new Class(16000,text=>{
+              const ms=Math.round(performance.now()-started);
+              firstTextMs??=ms;lastText=text;updates.push({ms,text});
+            },async(blob,signal,preview)=>{
+              assert.equal(preview,true,'Only live previews are measured');
+              // Register synchronously: blob serialization itself is asynchronous.
+              // Otherwise the harness can mistake a newly scheduled fetch for idle.
+              const entry={sentMs:Math.round(performance.now()-started),frames:(blob.size-44)/2,bytes:blob.size};
+              calls.push(entry);pending++;
+              const before=performance.now();
+              try{
+                const b=Buffer.from(await blob.arrayBuffer());
+                const response=await fetch('http://127.0.0.1:8002/api/stt?preview=true',{method:'POST',headers:{'Content-Type':'audio/wav'},body:b,signal});
+                entry.status=response.status;
+                if(!response.ok)throw Error('HTTP '+response.status);
+                const result=await response.json();
+                assert.equal(typeof result.text,'string');
+                entry.text=result.text;return result.text;
+              }catch(e){entry.error=String(e);throw e;}
+              finally{pending--;entry.ms=Math.round(performance.now()-before);}
+            });
+            try{
+              // Feed real recorded samples at their natural rate, in identical chunks.
+              const chunk=2048;
+              for(let p=0;p<audio.length;p+=chunk){
+                await sleep(Math.max(0,started+(p+Math.min(chunk,audio.length-p))/16-performance.now()));
+                t.push(audio.subarray(p,Math.min(audio.length,p+chunk)));
+              }
+              const atEnd={ms:Math.round(performance.now()-started),text:lastText};
+              const deadline=performance.now()+12000;
+              // Wait for the entire queue to settle, including a preview scheduled
+              // by the preceding promise's finally handler. Never cancel a live
+              // request just because the PCM feed has completed.
+              let quiet=0,lastCount=-1;
+              while(performance.now()<deadline){
+                const unchanged=lastCount===calls.length;
+                quiet=pending===0&&unchanged?quiet+1:0;
+                lastCount=calls.length;
+                if(quiet>=2)break;
+                await sleep(100);
+              }
+              assert.equal(pending,0,'A real inference exceeded the post-capture drain deadline');
+              assert.ok(quiet>=2,'Preview queue did not settle before the deadline');
+              assert.ok(calls.every(c=>Number.isFinite(c.ms)),'Unfinished request in results');
+              {
+                for(let i=1;i<calls.length;i++)assert.ok(calls[i].frames>calls[i-1].frames,'Each cumulative request must cover a larger complete prefix');
+              }
+              const row={id:sample.id,bucket:sample.bucket,seconds:sample.seconds,mode:label,reference:sample.reference,atEnd,firstTextMs,lastText,...errors(sample.reference,lastText),calls,updates};
+              console.log(JSON.stringify(row));rows.push(structuredClone(row));
+              fs.writeFileSync('evidencias-cumulativa/results.json',JSON.stringify({manifest,rows},null,2));
+            }finally{t.cancel();}
+          }
+          const warmup=await fetch('http://127.0.0.1:8002/api/stt?preview=true',{method:'POST',headers:{'Content-Type':'audio/wav'},body:fs.readFileSync('corpus-cumulativo/'+manifest.samples[0].direct)});
+          assert.equal(warmup.status,200);await warmup.json();
+          for(let i=0;i<manifest.samples.length;i++){
+            const s=manifest.samples[i];
+            const arms=i%2?[[Cumulative,'cumulative'],[Baseline,'baseline']]:[[Baseline,'baseline'],[Cumulative,'cumulative']];
+            for(const [Class,mode] of arms)await run(Class,mode,s);
+          }
+          const percentile=(a,p)=>{a.sort((x,y)=>x-y);return a[Math.max(0,Math.ceil(a.length*p)-1)]??null};
+          const stats=mode=>{
+            const rr=rows.filter(r=>r.mode===mode);
+            const lat=rr.flatMap(r=>r.calls.filter(c=>c.status===200).map(c=>c.ms));
+            const total=rr.reduce((n,r)=>n+r.words,0);
+            return {samples:rr.length,wer:rr.reduce((n,r)=>n+r.errors,0)/total,wer_at_end:rr.reduce((n,r)=>n+errors(r.reference,r.atEnd.text).errors,0)/total,first_text_p95_ms:percentile(rr.map(r=>r.firstTextMs??Infinity),.95),request_p95_ms:percentile(lat,.95),empty:rr.filter(r=>!r.lastText).length,failures:rr.flatMap(r=>r.calls).filter(c=>c.error).length,requests:rr.flatMap(r=>r.calls).length,uploaded_bytes:rr.flatMap(r=>r.calls).reduce((n,c)=>n+c.bytes,0)};
+          };
+          const baseline=stats('baseline'),cumulative=stats('cumulative');
+          const passed=cumulative.samples===8&&cumulative.empty===0&&cumulative.failures===0&&cumulative.wer<=baseline.wer+0.02&&cumulative.first_text_p95_ms<=12000&&cumulative.first_text_p95_ms<baseline.first_text_p95_ms;
+          const summary={baseline,cumulative,passed,limitation:'Human read speech replay through actual frontend transcriber and local Small inference; not a physical microphone or Vercel latency test. Both arms use the same Small service; the final revision is not measured.'};
+          fs.writeFileSync('evidencias-cumulativa/summary.json',JSON.stringify(summary,null,2));
+          console.log(JSON.stringify(summary,null,2));
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'## Comparação de prévia cumulativa: 1,6 s / 2 s versus 1 s / 1,5 s\n\n```json\n'+JSON.stringify(summary,null,2)+'\n```\n');
+          assert.ok(passed,'A configuração de 1 s precisa melhorar o P95 do primeiro texto, manter WER dentro de 2 pontos percentuais da referência e não apresentar falhas.');
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidencias-latencia-cumulativa
+          path: |
+            evidencias-cumulativa/
+            corpus-cumulativo/manifest.json
+          if-no-files-found: warn

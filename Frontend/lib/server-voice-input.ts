@@ -54,8 +54,8 @@ export function pcmWav(chunks: Float32Array[], sampleRate: number, frames: numbe
 }
 
 // Cumulative previews always reinterpret the recording from its beginning.
-export const LIVE_PREVIEW_SECONDS = 1.6;
-export const LIVE_REFRESH_SECONDS = 2.0;
+export const LIVE_PREVIEW_SECONDS = 1.0;
+export const LIVE_REFRESH_SECONDS = 1.5;
 export const LIVE_WINDOW_SECONDS = 4.8;
 export const LIVE_OVERLAP_SECONDS = 0.8;
 
@@ -124,7 +124,7 @@ export class ProgressiveTranscriber {
 
   private partial() {
     if (this.busy || this.finishing || this.cancelled) return;
-    const needed = this.attempted === 0 ? this.interval : this.refresh;
+    const needed = this.attempted === 0 || !this.text ? this.interval : this.refresh;
     if (this.frames - this.attempted < needed) return;
     const end = this.frames;
     this.attempted = end;

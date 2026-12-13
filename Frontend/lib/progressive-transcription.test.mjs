@@ -20,16 +20,20 @@ test('merges overlapping words without duplicating text, including accents and p
 test('cumulative snapshots serialize requests and replace provisional text without duplication',async()=>{
  const requests=[],updates=[];
  const p=new ProgressiveTranscriber(16000,text=>updates.push(text),(blob,signal,preview)=>new Promise(resolve=>requests.push({blob,resolve,signal,preview})));
- p.push(samples(1.6));assert.equal(requests.length,1);
- p.push(samples(2));assert.equal(requests.length,1);
+ p.push(samples(.9));assert.equal(requests.length,0);
+ p.push(samples(.1));assert.equal(requests.length,1);
+ assert.equal(seconds(requests[0].blob),1);
+ p.push(samples(1.5));assert.equal(requests.length,1);
  requests[0].resolve('Quero saber');await tick();assert.equal(requests.length,2);
- assert.equal(seconds(requests[1].blob),3.6);
+ assert.equal(seconds(requests[1].blob),2.5);
  requests[1].resolve('Quero saber sobre a tarifa');await tick();
- p.push(samples(2));assert.equal(requests.length,3);
+ p.push(samples(1.49));assert.equal(requests.length,2);
+ p.push(samples(.01));assert.equal(requests.length,3);
+ assert.equal(seconds(requests[2].blob),4);
  requests[2].resolve('Quero saber sobre a tarifa social de energia');await tick();
  assert.equal(updates.at(-1),'Quero saber sobre a tarifa social de energia');
  p.push(samples(.4));const final=p.finish();await tick();
- assert.equal(requests.length,4);assert.equal(requests[3].preview,false);assert.equal(seconds(requests[3].blob),6);
+ assert.equal(requests.length,4);assert.equal(requests[3].preview,false);assert.equal(seconds(requests[3].blob),4.4);
  requests[3].resolve('Quero saber sobre a Tarifa Social de Energia.');assert.equal(await final,'Quero saber sobre a Tarifa Social de Energia.');
  p.cancel();
 });
@@ -80,4 +84,16 @@ test('worklet mixes channels and flushes the last partial buffer exactly once',(
  vm.runInNewContext(readFileSync(new URL('../public/voice-capture.worklet.js',import.meta.url),'utf8'),{AudioWorkletProcessor:Base,Float32Array,registerProcessor:(_,ctor)=>Processor=ctor});
  const p=new Processor();p.process([[new Float32Array([1,0.5]),new Float32Array([-1,0.5])]]);p.port.onmessage({data:'flush'});
  assert.equal(messages[0].samples.length,2);assert.deepEqual([...messages[0].samples],[0,0.5]);assert.equal(messages[1].type,'flushed');p.process([[new Float32Array([1])]]);assert.equal(messages.length,2);
+});
+
+test('empty early preview retries after one additional second and preserves the full prefix',async()=>{
+ const durations=[],updates=[];
+ const p=new ProgressiveTranscriber(16000,text=>updates.push(text),async(blob,signal,preview)=>{
+   durations.push(seconds(blob));return durations.length===1?'':'Primeiras palavras';
+ });
+ p.push(samples(1));await tick();
+ assert.deepEqual(updates,[]);
+ p.push(samples(.9));await tick();assert.deepEqual(durations,[1]);
+ p.push(samples(.1));await tick();assert.deepEqual(durations,[1,2]);
+ assert.deepEqual(updates,['Primeiras palavras']);p.cancel();
 });
