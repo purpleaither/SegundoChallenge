@@ -211,6 +211,7 @@ class JudgeRequestSchedule:
 async def evaluate(args: argparse.Namespace) -> None:
     try:
         import httpx
+        from instructor import Mode
         from openai import AsyncOpenAI
         from pydantic import BaseModel
         from ragas import SingleTurnSample
@@ -238,6 +239,7 @@ async def evaluate(args: argparse.Namespace) -> None:
     results: list[dict[str, Any]] = []
     base_url = os.getenv("RAGAS_BASE_URL") or f"{rag.OLLAMA_URL}/v1"
     gemini = urlsplit(base_url).hostname == "generativelanguage.googleapis.com"
+    local = not os.getenv("RAGAS_BASE_URL") and not os.getenv("RAGAS_API_KEY")
     schedule = JudgeRequestSchedule(interval=7.0 if gemini else 0.0)
     async with AsyncOpenAI(
         api_key=os.getenv("RAGAS_API_KEY") or "ollama-local",
@@ -246,7 +248,7 @@ async def evaluate(args: argparse.Namespace) -> None:
             "request": [schedule.before_request],
             "response": [schedule.after_response],
         }),
-        timeout=45,
+        timeout=110 if local else 45,
         max_retries=1 if gemini else 0,
     ) as client:
         judge = llm_factory(
@@ -254,6 +256,7 @@ async def evaluate(args: argparse.Namespace) -> None:
             client=client,
             temperature=0,
             max_tokens=args.max_tokens,
+            mode=Mode.JSON_SCHEMA if local else None,
         )
 
         class JudgeProbe(BaseModel):
@@ -302,7 +305,7 @@ async def evaluate(args: argparse.Namespace) -> None:
                         reference=inputs.get("reference", ""),
                     )
 
-                    async with asyncio.timeout(150 if gemini else 75):
+                    async with asyncio.timeout(150 if gemini or local else 75):
                         if hasattr(metric, "single_turn_ascore"):
                             result_metric = await metric.single_turn_ascore(sample_obj)
                         elif hasattr(metric, "ascore"):

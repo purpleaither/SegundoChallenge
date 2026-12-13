@@ -8,7 +8,10 @@ if [[ ! -s "$samples" ]]; then
 fi
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"; rm -f "$samples"' EXIT
-if [[ -z "${RAGAS_API_KEY:-}" && -n "${GEMINI_API_KEY:-${GOOGLE_API_KEY:-}}" ]]; then
+if [[ "${RAGAS_JUDGE_MODE:-configurado}" == local ]]; then
+  unset RAGAS_API_KEY RAGAS_BASE_URL
+  judge=qwen2.5:3b
+elif [[ -z "${RAGAS_API_KEY:-}" && -n "${GEMINI_API_KEY:-${GOOGLE_API_KEY:-}}" ]]; then
   export RAGAS_API_KEY="${GEMINI_API_KEY:-$GOOGLE_API_KEY}"
   export RAGAS_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
   judge=${RAGAS_JUDGE_MODEL:-gemini-3.5-flash-lite}
@@ -16,9 +19,15 @@ else
   judge=${RAGAS_JUDGE_MODEL:-qwen2.5:3b}
 fi
 if [[ -z "${RAGAS_API_KEY:-}" ]]; then
+  docker exec guia-qa-ollama ollama stop "${OLLAMA_EMBEDDING_MODEL:-bge-m3}"
   docker exec guia-qa-ollama ollama pull "$judge"
   curl -fsS "${OLLAMA_URL:?}/api/tags" | jq -er --arg model "$judge" \
     '.models[] | select(.name == $model) | .digest' > "$output/judge-version.txt"
+  # Reserve contexto para a pergunta, os documentos e as instruções do RAGAS.
+  printf 'FROM %s\nPARAMETER num_ctx 16384\n' "$judge" > "$output/judge.Modelfile"
+  docker exec -i guia-qa-ollama sh -c 'cat > /tmp/guia-ragas.Modelfile' < "$output/judge.Modelfile"
+  docker exec guia-qa-ollama ollama create guia-ragas-judge -f /tmp/guia-ragas.Modelfile
+  judge=guia-ragas-judge
 fi
 set +e
 RAGAS_REDACT_ERRORS=1 python Dados-RAG/RAG/avaliar_ragas.py avaliar \

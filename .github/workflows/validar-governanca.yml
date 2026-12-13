@@ -10,6 +10,11 @@ on:
         type: choice
         options: [todas, comparacao-agentes]
         default: todas
+      juiz_ragas:
+        description: Provedor do juiz RAGAS
+        type: choice
+        options: [configurado, local]
+        default: configurado
 
 permissions:
   contents: read
@@ -243,8 +248,9 @@ jobs:
           path: ${{ env.EVIDENCE_DIR }}/report.json
       - name: Aplicar RAGAS às respostas do grafo
         if: success() || failure()
-        timeout-minutes: 35
+        timeout-minutes: 55
         env:
+          RAGAS_JUDGE_MODE: ${{ inputs.juiz_ragas }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           RAGAS_API_KEY: ${{ secrets.RAGAS_API_KEY }}
