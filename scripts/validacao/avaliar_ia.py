@@ -8,6 +8,7 @@ Métricas objetivas não substituem revisão humana de fatos, nem RAGAS.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from contextlib import ExitStack
 import hashlib
 import math
@@ -120,13 +121,18 @@ def measure(question, forced=None, fixture=None):
         summary = collector.build_llm_summary()
         nodes = [n["node"] for n in collector.nodes]
         successful_calls = sum(call.get("success") is True for call in collector.llm_calls)
+        llm_error_categories = dict(Counter(
+            call.get("error_category") or "unknown"
+            for call in collector.llm_calls if call.get("success") is not True
+        ))
         fallback_count = len(state.get("eventos_fallback") or []) + collector.build_rag_summary(len(state.get("documentos_encontrados") or []))["engine_fallback_count"]
     return state, {
         **initial, "actual_pattern": state.get("padrao_execucao"),
         "status": state.get("status_api"), "degraded": bool(state.get("modo_degradado")),
         "latency_ms": round(1000 * (time.perf_counter() - started), 2),
         "llm_calls": summary["calls_count"], "tokens": summary["total_tokens"],
-        "successful_llm_calls": successful_calls, "fallback_events": fallback_count,
+        "successful_llm_calls": successful_calls, "llm_error_categories": llm_error_categories,
+        "fallback_events": fallback_count,
         "input_tokens": summary["input_tokens"], "output_tokens": summary["output_tokens"],
         "models": summary["models_used"], "nodes": nodes,
         "reflexion_iterations": state.get("iteracao_reflexion", 0),
@@ -225,6 +231,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", choices=("agents", "security"), required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--require-index", action="store_true")
     args = parser.parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -252,6 +259,11 @@ def main():
         for name in config._obter_ordem_provedores_secundarios()
     )):
         report.update(status="not_run", reason="Nenhum provedor real configurado para o ambiente de teste.")
+        save()
+        return 2
+
+    if args.require_index and not (rag.VECTOR_DB_PATH / ".guia-corpus-sha256").is_file():
+        report.update(status="not_run", reason="A preparação do índice do corpus oficial não foi concluída.")
         save()
         return 2
 

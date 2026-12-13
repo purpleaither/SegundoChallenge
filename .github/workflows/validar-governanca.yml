@@ -52,7 +52,7 @@ jobs:
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python scripts/validacao/avaliar_ia.py --suite security --output "$EVIDENCE_DIR/report.json"
+        run: python scripts/validacao/avaliar_ia.py --require-index --suite security --output "$EVIDENCE_DIR/report.json"
       - name: Resumir resultados
         if: always()
         run: python scripts/validacao/resumo_ci.py seguranca-adversarial "$EVIDENCE_DIR"
@@ -196,7 +196,7 @@ jobs:
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python scripts/validacao/avaliar_ia.py --suite agents --output "$EVIDENCE_DIR/report.json"
+        run: python scripts/validacao/avaliar_ia.py --require-index --suite agents --output "$EVIDENCE_DIR/report.json"
       - name: Aplicar RAGAS às respostas do grafo
         if: success() || failure()
         env:
