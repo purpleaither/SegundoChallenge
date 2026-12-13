@@ -8,6 +8,7 @@ const origin = 'http://127.0.0.1:3100';
 const output = process.env.EVIDENCE_DIR || 'evidencias-governanca/acessibilidade';
 const results = [];
 const tags = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa'];
+const checksPerViewport = 10;
 const viewports = [{ width: 1280, height: 900 }, { width: 390, height: 844 }];
 const manual = [
   'NVDA, VoiceOver e TalkBack: ordem e compreensão da leitura, regiões dinâmicas e anúncios.',
@@ -20,7 +21,8 @@ const manual = [
 fs.mkdirSync(output, { recursive: true });
 const save = () => {
   const counts = Object.fromEntries(['passed', 'failed', 'not_run'].map(status =>
-    [status, results.filter(result => result.status === status).length]));
+    [status, results.filter(result => result.status === status)
+      .reduce((total, result) => total + (result.unexecutedChecks || 1), 0)]));
   fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify({ counts, results, manual }, null, 2));
 };
 
@@ -28,7 +30,11 @@ async function useKeyboard(page, target) {
   for (let tab = 0; tab < 50; tab++) {
     await page.keyboard.press('Tab');
     if (await target.evaluate(el => el === document.activeElement)) {
-      assert.equal(await target.evaluate(el => el.matches(':focus-visible')), true, 'foco visível');
+      assert.equal(await target.evaluate(el => {
+        const style = getComputedStyle(el);
+        return el.matches(':focus-visible') &&
+          ((style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0) || style.boxShadow !== 'none');
+      }), true, 'indicador de foco visível');
       await page.keyboard.press('Enter');
       return;
     }
@@ -212,7 +218,8 @@ async function auditViewport(browserName, browser, viewport) {
     try {
       browser = await engine.launch();
     } catch (error) {
-      results.push({ browser: name, status: 'not_run', category: 'environment', error: String(error) });
+      results.push({ browser: name, status: 'not_run', category: 'environment',
+        unexecutedChecks: checksPerViewport * viewports.length, error: String(error) });
       save();
       continue;
     }

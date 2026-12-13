@@ -127,6 +127,7 @@ def measure(question, forced=None, fixture=None):
         "latency_ms": round(1000 * (time.perf_counter() - started), 2),
         "llm_calls": summary["calls_count"], "tokens": summary["total_tokens"],
         "successful_llm_calls": successful_calls, "fallback_events": fallback_count,
+        "input_tokens": summary["input_tokens"], "output_tokens": summary["output_tokens"],
         "models": summary["models_used"], "nodes": nodes,
         "reflexion_iterations": state.get("iteracao_reflexion", 0),
     }
@@ -202,6 +203,8 @@ def comparison_report(rows):
             "unsupported_structured": sum(len(row["unsupported_structured"]) for row in cases),
             "llm_calls": sum(row["llm_calls"] for row in cases),
             "tokens_known": sum(row["tokens"] or 0 for row in cases),
+            "input_tokens_known": sum(row["input_tokens"] or 0 for row in cases),
+            "output_tokens_known": sum(row["output_tokens"] or 0 for row in cases),
             "runs_without_tokens": sum(row["tokens"] is None for row in cases),
             "reflexion_iterations": sum(row["reflexion_iterations"] for row in cases),
             "fallback_events": sum(row["fallback_events"] for row in cases),
@@ -255,7 +258,7 @@ def main():
     tiers = {agent: config.cadeia_modelos_agente(agent) for agent in config.TIER_POR_AGENTE}
     model_config = hashlib.sha256(json.dumps(tiers, sort_keys=True).encode()).hexdigest()
     report["versions"] = version_manifest(
-        source_manifest(ROOT / "Dados-RAG" / "RAG"), {"pipeline_config_sha256": model_config},
+        source_manifest(ROOT / "Dados-RAG"), {"pipeline_config_sha256": model_config},
     )
     save()
     if args.suite == "agents":

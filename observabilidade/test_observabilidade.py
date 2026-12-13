@@ -454,13 +454,13 @@ class HttpAndPipelineObservabilityTests(unittest.TestCase):
         self.assertNotIn("123.456.789-00", self._all_logs_text())
 
     def test_lock_busy_e_unexpected_error_registrados_no_multiagent_service(self) -> None:
-        service.lock.acquire()
-        try:
-            with patch.object(service, "configured", return_value=True):
-                with self.assertRaises(service.PipelineBusy):
-                    service.execute_pipeline("Pergunta teste")
-        finally:
-            service.lock.release()
+        # Exercise the busy branch without changing the application's concurrency limit.
+        with (
+            patch.object(service, "configured", return_value=True),
+            patch.object(service.lock, "acquire", return_value=False),
+        ):
+            with self.assertRaises(service.PipelineBusy):
+                service.execute_pipeline("Pergunta teste")
 
         with (
             patch.object(service, "configured", return_value=True),

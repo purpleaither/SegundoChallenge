@@ -218,7 +218,13 @@ def _serialized_retrieval(fn):
 
 
 @_serialized_retrieval
-def _buscar_trechos_brutos(pergunta: str, k: int = TOP_K * 4) -> list[dict]:
+def _buscar_trechos_brutos(
+    pergunta: str,
+    k: int = TOP_K * 4,
+    *,
+    limiar_primario: float | None = None,
+    permitir_fallback_local: bool = True,
+) -> list[dict]:
     """Consulta KnowledgeBase (bge-m3/Ollama) se disponível; caso contrário, usa o ChromaDB local."""
     mapa = _mapa_programas()
     node_atual = get_current_node() or "retriever"
