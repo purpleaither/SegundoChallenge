@@ -48,6 +48,11 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
                 not isinstance(context, str) for context in row["retrieved_contexts"]
             ):
                 raise ValueError(f"Contextos recuperados inválidos no caso {row['id']}.")
+        if "faithfulness_contexts" in row and (
+            not isinstance(row["faithfulness_contexts"], list)
+            or any(not isinstance(context, str) for context in row["faithfulness_contexts"])
+        ):
+            raise ValueError(f"Evidências da resposta inválidas no caso {row['id']}.")
         ids.add(row["id"])
     if not rows:
         raise ValueError(f"Nenhum caso encontrado em {path}.")
@@ -85,7 +90,11 @@ def metric_inputs(
     response: str,
     retrieved_contexts: list[str],
     reference: str | None = None,
+    *,
+    faithfulness_contexts: list[str] | None = None,
 ) -> dict[str, Any]:
+    if name == "faithfulness" and faithfulness_contexts is not None:
+        retrieved_contexts = faithfulness_contexts
     inputs: dict[str, Any] = {
         "user_input": user_input,
         "retrieved_contexts": retrieved_contexts,
@@ -282,6 +291,7 @@ async def evaluate(args: argparse.Namespace) -> None:
                     sample["response"],
                     sample.get("retrieved_contexts", []),
                     sample.get("reference"),
+                    faithfulness_contexts=sample.get("faithfulness_contexts"),
                 )
                 try:
                     row["max_tokens_por_metrica"][name] = args.max_tokens

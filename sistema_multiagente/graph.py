@@ -352,6 +352,7 @@ def estado_inicial(mensagem: str) -> EstadoSistema:
         "perfil_extraido": None,
         "query_busca": None,
         "documentos_encontrados": None,
+        "evidencias_resposta": None,
         "plano_rewoo": None,
         "evidencias_rewoo": None,
         "analise_elegibilidade": None,

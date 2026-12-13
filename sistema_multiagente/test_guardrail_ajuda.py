@@ -371,6 +371,29 @@ class RespostaDuplaBeneficiosEAjudaTests(unittest.TestCase):
         self.assertIn("Bolsa Família", estado["resposta_beneficios"])
         self.assertIn("188", estado["mensagem_apoio"])
 
+    def test_comunicador_registra_apenas_as_fontes_enviadas_a_redacao(self) -> None:
+        documento = "Programa oficial: Bolsa Família"
+        ignorado = "Programa oficial: BPC"
+        nota = "Nota normativa oficial sobre o CadÚnico"
+        state = {
+            **graph.estado_inicial("Onde atualizo o CadÚnico?"),
+            "documentos_encontrados": [documento, ignorado],
+            "analise_elegibilidade": {"programas_avaliados": [
+                {"nome_programa": "Bolsa Família", "status_elegibilidade": "potencialmente_elegivel"},
+                {"nome_programa": "BPC", "status_elegibilidade": "inelegivel"},
+            ]},
+        }
+        with (
+            patch.object(agents, "montar_notas_normativas_auxiliares", return_value=nota),
+            patch.object(agents, "_invocar_texto_resiliente", return_value=("Orientação.", "modelo-teste")) as invocar,
+        ):
+            resultado = agents.agente_comunicador(state)
+        self.assertEqual(resultado["evidencias_resposta"], [documento, nota])
+        prompt = invocar.call_args.args[-1]
+        self.assertIn(documento, prompt)
+        self.assertIn(nota, prompt)
+        self.assertNotIn(ignorado, prompt)
+
     def test_pedido_amplo_com_tres_facetas_usa_rewoo(self) -> None:
         separadas = "Estou desempregada, preciso comprar botijão de gás e pagar a conta de luz."
         cenarios = (

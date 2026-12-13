@@ -122,6 +122,23 @@ class RagasEvaluationInputTests(unittest.TestCase):
             },
         )
 
+    def test_fidelidade_usa_evidencias_da_redacao_sem_alterar_recuperacao(self) -> None:
+        for metric, context in (
+            ("faithfulness", ["Documento pertinente", "Nota normativa oficial"]),
+            ("context_precision", ["Contexto bruto"]),
+            ("context_recall", ["Contexto bruto"]),
+        ):
+            with self.subTest(metric=metric):
+                inputs = metric_inputs(
+                    metric,
+                    "Pergunta",
+                    "Resposta",
+                    ["Contexto bruto"],
+                    "Referência",
+                    faithfulness_contexts=["Documento pertinente", "Nota normativa oficial"],
+                )
+                self.assertEqual(inputs["retrieved_contexts"], context)
+
 
 class LocalEvaluationConfigTests(unittest.TestCase):
     def test_ragas_judge_defaults_to_local_ollama_model(self) -> None:

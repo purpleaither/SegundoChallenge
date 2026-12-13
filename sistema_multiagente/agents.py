@@ -449,7 +449,7 @@ REGRAS_COMUNICACAO_P02 = f"""Regras obrigatórias de comunicação ao cidadão (
    Leis, decretos e portarias: NÃO cite números de leis, decretos, portarias ou resoluções, nem escreva "Base legal". Só mencione a legislação quando o cidadão pedir explicitamente as leis ou normas — e, nesse caso, cite apenas as que constam nos documentos oficiais, de forma breve.
 6. Transparência sem repetição: quando algum critério (ou regra como acumulação de benefícios) não estiver claro nos documentos oficiais, não afirme nada sobre ele e diga, de forma natural, que esse detalhe é confirmado no CRAS ou no órgão responsável. Use no máximo uma nota breve após a lista, sem repetir a mesma frase em cada item.
 7. Se nenhum programa for pertinente, diga isso com honestidade em 1 ou 2 frases e oriente a procurar o CRAS para uma avaliação completa.
-8. Inclua obrigatoriamente a seção "**Próximos passos práticos**" com 2 ou 3 itens numerados, curtos, diretos e personalizados para o caso (se o CadÚnico estiver ausente, desatualizado há mais de 2 anos ou sem todos os moradores da casa, coloque a atualização/inscrição no CadÚnico no CRAS como o passo 1 prioritário; em seguida oriente confirmar os programas e levar documento com foto, CPF de todos os moradores, comprovante de residência, conta de luz, laudos médicos ou comprovantes escolares quando aplicável).
+8. Inclua obrigatoriamente a seção "**Próximos passos práticos**" com 2 ou 3 itens numerados, curtos, diretos e personalizados para o caso (se o CadÚnico estiver ausente, desatualizado há mais de 2 anos ou sem todos os moradores da casa, coloque a atualização/inscrição no CadÚnico no CRAS como o passo 1 prioritário; em seguida oriente confirmar os programas no órgão responsável). Mencione documentos exigidos, canais específicos e procedimentos apenas quando constarem das evidências fornecidas. Se não houver esse detalhe, oriente a confirmar o que levar antes do atendimento.
 9. Termine SEMPRE com este aviso, literalmente: "{AVISO_INSTITUCIONAL}"
 10. Responda em português, em Markdown simples (negrito e listas curtas)."""
 
@@ -1184,6 +1184,7 @@ def agente_comunicador(state: EstadoSistema) -> dict:
 
     return {
         "resposta_final": _garantir_aviso_institucional(texto),
+        "evidencias_resposta": docs_pertinentes + ([notas_normativas] if notas_normativas else []),
         "modelos_utilizados": _registrar_modelo(state, "comunicador", modelo_usado),
         "status_api": STATUS_SUCESSO,
     }
@@ -1385,6 +1386,7 @@ def agente_rewoo_solver(state: EstadoSistema) -> dict:
     return {
         "analise_elegibilidade": analise_dump,
         "resposta_final": _garantir_aviso_institucional(texto_sintese),
+        "evidencias_resposta": docs_pertinentes + ([notas_normativas] if notas_normativas else []),
         "modelos_utilizados": modelos,
         "status_api": STATUS_SUCESSO,
     }
@@ -1494,12 +1496,17 @@ def agente_reflexion_revisor(state: EstadoSistema) -> dict:
     critica = state.get("critica_reflexion") or {}
     nota_apoio = NOTA_ORQUESTRACAO_APOIO_SEPARADO if state.get("categoria_encaminhamento") else ""
     resposta_anterior = (state.get("resposta_final") or "").strip()
+    documentos = list(state.get("documentos_encontrados") or [])
+    notas_normativas = montar_notas_normativas_auxiliares(
+        state["mensagem_usuario"], state.get("perfil_extraido")
+    )
+    evidencias = documentos + ([notas_normativas] if notas_normativas else [])
     contexto_base = (
         f"RELATO ORIGINAL DO CIDADÃO:\n{state['mensagem_usuario']}\n\n"
         "PERFIL SOCIOECONÔMICO EXTRAÍDO:\n"
         + _json_compacto(state.get("perfil_extraido") or {})
         + "\n\nDOCUMENTOS OFICIAIS RECUPERADOS:\n\n"
-        + ("\n\n".join(state.get("documentos_encontrados") or []) or "Nenhum documento recuperado.")
+        + ("\n\n".join(evidencias) or "Nenhum documento recuperado.")
         + "\n\n---\nANÁLISE DE ELEGIBILIDADE ANTERIOR:\n"
         + _json_compacto(state.get("analise_elegibilidade") or {})
         + f"\n\nRESPOSTA ANTERIOR:\n{resposta_anterior}\n\n"
@@ -1573,6 +1580,7 @@ def agente_reflexion_revisor(state: EstadoSistema) -> dict:
         "iteracao_reflexion": nova_iteracao,
         "analise_elegibilidade": analise_dump,
         "resposta_final": _garantir_aviso_institucional(texto_rev),
+        "evidencias_resposta": evidencias,
         "modelos_utilizados": _registrar_modelo(state, chave_agente, modelo_reg),
         "status_api": STATUS_SUCESSO,
     }

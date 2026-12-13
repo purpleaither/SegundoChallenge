@@ -57,6 +57,7 @@ class EstadoSistema(TypedDict):
     perfil_extraido: Optional[dict]
     query_busca: Optional[str]
     documentos_encontrados: Optional[List[str]]
+    evidencias_resposta: Optional[List[str]]
     plano_rewoo: Optional[List[dict]]
     evidencias_rewoo: Optional[dict]
     analise_elegibilidade: Optional[dict]

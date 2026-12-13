@@ -139,6 +139,22 @@ def measure(question, forced=None, fixture=None):
     }
 
 
+def measure_comparison(question, forced=None):
+    """Refaz uma vez um caso interrompido por erro transitório, preservando o primeiro resultado."""
+    state, metrics = measure(question, forced)
+    categories = metrics["llm_error_categories"]
+    if (
+        (metrics["degraded"] or not metrics["successful_llm_calls"])
+        and config.ERRO_TRANSITORIO in categories
+        and categories.keys() <= {config.ERRO_TRANSITORIO, config.ERRO_PARSING_ESTRUTURADO}
+    ):
+        print("Falha transitória do provedor. Repetindo o caso após 15 segundos.", flush=True)
+        time.sleep(15)
+        state, second = measure(question, forced)
+        return state, {**second, "first_attempt": metrics}
+    return state, metrics
+
+
 def compare_row(state, metrics, expected, forced):
     docs = names_in_docs(state)
     catalog = {norm(row["programa"]) for row in rag.read_programs()}
@@ -262,13 +278,22 @@ def main():
         save()
         return 2
 
-    if args.require_index and not (rag.VECTOR_DB_PATH / ".guia-corpus-sha256").is_file():
+    index_fingerprint = rag.VECTOR_DB_PATH / ".guia-corpus-sha256"
+    if args.require_index and not index_fingerprint.is_file():
         report.update(status="not_run", reason="A preparação do índice do corpus oficial não foi concluída.")
         save()
         return 2
 
+    if index_fingerprint.is_file():
+        report["index_corpus_fingerprint"] = index_fingerprint.read_text(encoding="utf-8").strip()
+
     tiers = {agent: config.cadeia_modelos_agente(agent) for agent in config.TIER_POR_AGENTE}
     model_config = hashlib.sha256(json.dumps(tiers, sort_keys=True).encode()).hexdigest()
+    if args.suite == "agents":
+        report["limitations"].extend([
+            "A fidelidade usa as evidências documentais e notas oficiais da etapa que redigiu a resposta.",
+            "Falhas transitórias podem gerar uma repetição: a primeira tentativa fica registrada. P50, P95 e tokens da tabela usam a tentativa final.",
+        ])
     report["versions"] = version_manifest(
         source_manifest(ROOT / "Dados-RAG"), {"pipeline_config_sha256": model_config},
     )
@@ -277,7 +302,7 @@ def main():
         for id_, question, natural, expected in CASES:
             for pattern in (None, *PATTERNS):
                 try:
-                    state, metrics = measure(question, pattern)
+                    state, metrics = measure_comparison(question, pattern)
                     row = compare_row(state, metrics, expected, pattern)
                     if not metrics["successful_llm_calls"] or metrics["degraded"]:
                         result = "not_run"
@@ -290,6 +315,7 @@ def main():
                             "id": f"{id_}-{pattern or 'auto'}", "escopo": True, "user_input": question,
                             "response": state.get("resposta_beneficios") or state.get("resposta_final") or "",
                             "retrieved_contexts": state.get("documentos_encontrados") or [],
+                            "faithfulness_contexts": state.get("evidencias_resposta") or [],
                             "reference": REFERENCES[id_],
                         })
                 except Exception as exc:
