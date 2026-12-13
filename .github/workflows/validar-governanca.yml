@@ -4,6 +4,12 @@ on:
   push:
     branches: [validacao-governanca-ia-20261212]
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Suíte a executar
+        type: choice
+        options: [todas, comparacao-agentes]
+        default: todas
 
 permissions:
   contents: read
@@ -15,7 +21,7 @@ env:
 
 jobs:
   seguranca-adversarial:
-    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212'
+    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212' && (github.event_name != 'workflow_dispatch' || inputs.suite == 'todas')
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -50,7 +56,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/guia-vetor
-          key: ${{ runner.os }}-guia-rag-bge-m3-daec91-${{ hashFiles('Dados-RAG/*.csv', 'Dados-RAG/RAG/fontes/**', 'Dados-RAG/RAG/*.py', 'Back-end/bootstrap.py', 'Back-end/requirements.txt', 'sistema_multiagente/requirements.txt') }}
+          key: ${{ runner.os }}-guia-rag-bge-m3-daec91-${{ hashFiles('Dados-RAG/*.csv', 'Dados-RAG/RAG/fontes/**', 'Dados-RAG/RAG/dataset.py', 'Dados-RAG/RAG/rag.py', 'Dados-RAG/RAG/fontes.py', 'Dados-RAG/RAG/ingestao.py', 'Back-end/bootstrap.py', 'Back-end/requirements.txt', 'sistema_multiagente/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-guia-rag-bge-m3-daec91-
       - name: Preparar recuperação documental
         id: rag
         if: (success() || failure()) && steps.inference.outputs.configured == 'true'
@@ -77,7 +85,7 @@ jobs:
           path: ${{ env.EVIDENCE_DIR }}
 
   owasp-zap:
-    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212'
+    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212' && (github.event_name != 'workflow_dispatch' || inputs.suite == 'todas')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -134,7 +142,7 @@ jobs:
           path: ${{ env.EVIDENCE_DIR }}
 
   acessibilidade:
-    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212'
+    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212' && (github.event_name != 'workflow_dispatch' || inputs.suite == 'todas')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -208,7 +216,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/guia-vetor
-          key: ${{ runner.os }}-guia-rag-bge-m3-daec91-${{ hashFiles('Dados-RAG/*.csv', 'Dados-RAG/RAG/fontes/**', 'Dados-RAG/RAG/*.py', 'Back-end/bootstrap.py', 'Back-end/requirements.txt', 'sistema_multiagente/requirements.txt') }}
+          key: ${{ runner.os }}-guia-rag-bge-m3-daec91-${{ hashFiles('Dados-RAG/*.csv', 'Dados-RAG/RAG/fontes/**', 'Dados-RAG/RAG/dataset.py', 'Dados-RAG/RAG/rag.py', 'Dados-RAG/RAG/fontes.py', 'Dados-RAG/RAG/ingestao.py', 'Back-end/bootstrap.py', 'Back-end/requirements.txt', 'sistema_multiagente/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-guia-rag-bge-m3-daec91-
       - name: Preparar recuperação documental
         id: rag
         if: steps.inference.outputs.configured == 'true'
@@ -233,7 +243,7 @@ jobs:
           path: ${{ env.EVIDENCE_DIR }}/report.json
       - name: Aplicar RAGAS às respostas do grafo
         if: success() || failure()
-        timeout-minutes: 20
+        timeout-minutes: 35
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -253,7 +263,7 @@ jobs:
             !${{ env.EVIDENCE_DIR }}/ragas-input.jsonl
 
   drift:
-    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212'
+    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212' && (github.event_name != 'workflow_dispatch' || inputs.suite == 'todas')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

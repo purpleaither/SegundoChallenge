@@ -4,12 +4,14 @@ import argparse
 import asyncio
 import csv
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import math
 import os
 from pathlib import Path
 import sys
 from typing import Any
+from urllib.parse import urlsplit
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -160,8 +162,46 @@ def collect(args: argparse.Namespace) -> None:
     print(f"Amostras salvas em {samples_path}")
 
 
+class JudgeRequestSchedule:
+    """Respeita o intervalo e o cooldown do provedor entre chamadas do juiz."""
+
+    def __init__(self, interval: float) -> None:
+        self.interval = interval
+        self.next_request_at = 0.0
+
+    async def before_request(self, _request) -> None:
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        wait = max(0.0, self.next_request_at - now)
+        self.next_request_at = now + wait + self.interval
+        if wait:
+            await asyncio.sleep(wait)
+
+    async def after_response(self, response) -> None:
+        if response.is_error:
+            print(f"  Juiz retornou HTTP {response.status_code}.", flush=True)
+        if response.status_code != 429:
+            return
+        provided_delay = response.headers.get("Retry-After", "")
+        try:
+            delay = float(provided_delay)
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(provided_delay)
+                delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                delay = 60.0
+        if not math.isfinite(delay):
+            delay = 60.0
+        cooldown = max(self.interval, delay)
+        self.next_request_at = max(
+            self.next_request_at, asyncio.get_running_loop().time() + cooldown,
+        )
+
+
 async def evaluate(args: argparse.Namespace) -> None:
     try:
+        import httpx
         from openai import AsyncOpenAI
         from pydantic import BaseModel
         from ragas import SingleTurnSample
@@ -187,11 +227,18 @@ async def evaluate(args: argparse.Namespace) -> None:
         "context_recall",
     ]
     results: list[dict[str, Any]] = []
+    base_url = os.getenv("RAGAS_BASE_URL") or f"{rag.OLLAMA_URL}/v1"
+    gemini = urlsplit(base_url).hostname == "generativelanguage.googleapis.com"
+    schedule = JudgeRequestSchedule(interval=7.0 if gemini else 0.0)
     async with AsyncOpenAI(
         api_key=os.getenv("RAGAS_API_KEY") or "ollama-local",
-        base_url=os.getenv("RAGAS_BASE_URL") or f"{rag.OLLAMA_URL}/v1",
+        base_url=base_url,
+        http_client=httpx.AsyncClient(event_hooks={
+            "request": [schedule.before_request],
+            "response": [schedule.after_response],
+        }),
         timeout=45,
-        max_retries=0,
+        max_retries=1 if gemini else 0,
     ) as client:
         judge = llm_factory(
             args.juiz,
@@ -204,7 +251,7 @@ async def evaluate(args: argparse.Namespace) -> None:
             ready: bool
 
         try:
-            async with asyncio.timeout(55):
+            async with asyncio.timeout(120):
                 probe = await judge.agenerate("Responda com o campo ready igual a true.", JudgeProbe)
                 if not probe.ready:
                     raise ValueError("Resposta inesperada do juiz.")
@@ -245,7 +292,7 @@ async def evaluate(args: argparse.Namespace) -> None:
                         reference=inputs.get("reference", ""),
                     )
 
-                    async with asyncio.timeout(75):
+                    async with asyncio.timeout(150 if gemini else 75):
                         if hasattr(metric, "single_turn_ascore"):
                             result_metric = await metric.single_turn_ascore(sample_obj)
                         elif hasattr(metric, "ascore"):
