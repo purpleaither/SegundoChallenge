@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+output=$1
+samples="$output/ragas-input.jsonl"
+if [[ ! -s "$samples" ]]; then
+  printf '{"status":"not_run","reason":"Sem amostras de inferência real."}\n' > "$output/ragas-status.json"
+  exit 2
+fi
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"; rm -f "$samples"' EXIT
+judge=${RAGAS_JUDGE_MODEL:-qwen2.5:3b}
+if [[ -z "${RAGAS_API_KEY:-}" ]]; then
+  docker exec guia-qa-ollama ollama pull "$judge"
+  curl -fsS "${OLLAMA_URL:?}/api/tags" | jq -er --arg model "$judge" \
+    '.models[] | select(.name == $model) | .digest' > "$output/judge-version.txt"
+fi
+set +e
+RAGAS_REDACT_ERRORS=1 python Dados-RAG/RAG/avaliar_ragas.py avaliar \
+  --amostras "$samples" --saida "$scratch" --juiz "$judge"
+status=$?
+set -e
+if [[ ! -f "$scratch/resumo.json" ]]; then
+  printf '{"status":"not_run","reason":"O avaliador RAGAS terminou sem resumo."}\n' > "$output/ragas-status.json"
+  exit 2
+fi
+cp "$scratch/resumo.json" "$output/ragas-summary.json"
+python - "$output" "$scratch" "$status" <<'PY'
+import json
+from pathlib import Path
+import statistics
+import sys
+
+output, scratch, status = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
+summary = json.loads((output / "ragas-summary.json").read_text())
+comparison = json.loads((output / "report.json").read_text())
+rows = [json.loads(line) for line in (scratch / "resultados.jsonl").read_text().splitlines()]
+by_pattern = {}
+for pattern in ("padrao", "rewoo", "reflexion", "auto"):
+    matched = [row for row in rows if row["id"].endswith("-" + pattern)]
+    metrics = {}
+    for metric in summary["metricas"]:
+        values = [row[metric] for row in matched if row[metric] is not None]
+        metrics[metric] = {"mean": statistics.mean(values) if values else None, "evaluated": len(values)}
+    by_pattern[pattern] = metrics
+complete = summary["amostras"] == comparison["planned"] and all(
+    bucket["avaliadas"] == comparison["planned"] for bucket in summary["metricas"].values()
+)
+threshold_ok = all(
+    bucket["faithfulness"]["mean"] is not None and bucket["faithfulness"]["mean"] >= .90
+    for bucket in by_pattern.values()
+)
+result = "passed" if not status and complete and threshold_ok else "failed" if complete else "incomplete"
+(output / "ragas-status.json").write_text(json.dumps({
+    "status": result, "by_pattern": by_pattern,
+    "samples": summary["amostras"], "expected": comparison["planned"],
+    "faithfulness_threshold": .90,
+}, ensure_ascii=False, indent=2))
+sys.exit({"passed": 0, "failed": 1, "incomplete": 2}[result])
+PY

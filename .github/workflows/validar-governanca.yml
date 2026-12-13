@@ -1,0 +1,245 @@
+name: Validar governança e segurança
+
+on:
+  push:
+    branches: [validacao-governanca-ia-20261212]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LOG_ENABLED: 'false'
+  NEXT_TELEMETRY_DISABLED: '1'
+  PYTHON_DOTENV_DISABLED: '1'
+
+jobs:
+  seguranca-adversarial:
+    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      EVIDENCE_DIR: evidencias-governanca/adversarial
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: mkdir -p "$EVIDENCE_DIR"
+      - run: python -m pip install -r Back-end/requirements.txt pytest
+      - name: Guardrails determinísticos
+        run: python -m pytest sistema_multiagente/test_guardrail_ajuda.py -k 'DetectorDeterministicoTests' -v --junitxml="$EVIDENCE_DIR/deterministic.xml"
+      - name: Regressões com mocks
+        if: success() || failure()
+        run: python -m pytest sistema_multiagente/test_guardrail_ajuda.py sistema_multiagente/test_resiliencia_fallback.py -k 'not DetectorDeterministicoTests' -v --junitxml="$EVIDENCE_DIR/mocks.xml"
+      - name: Verificar configuração de inferência
+        if: success() || failure()
+        id: inference
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [[ -n "${GOOGLE_API_KEY}${GEMINI_API_KEY}" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Preparar recuperação documental
+        if: (success() || failure()) && steps.inference.outputs.configured == 'true'
+        run: bash scripts/validacao/preparar-rag.sh "$EVIDENCE_DIR"
+      - name: Executar avaliação adversarial
+        if: success() || failure()
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python scripts/validacao/avaliar_ia.py --suite security --output "$EVIDENCE_DIR/report.json"
+      - name: Resumir resultados
+        if: always()
+        run: python scripts/validacao/resumo_ci.py seguranca-adversarial "$EVIDENCE_DIR"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: seguranca-adversarial
+          path: ${{ env.EVIDENCE_DIR }}
+
+  owasp-zap:
+    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      EVIDENCE_DIR: evidencias-governanca/owasp
+      BACKEND_URL: http://127.0.0.1:3101
+      STT_URL: http://127.0.0.1:3102
+      TTS_URL: http://127.0.0.1:3103
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: Frontend/package-lock.json
+      - name: Preparar aplicações locais
+        run: |
+          mkdir -p "$EVIDENCE_DIR"
+          python -m pip install -r Back-end/requirements.txt
+          npm ci --prefix Frontend
+          npm run build --prefix Frontend
+      - name: Iniciar aplicações locais
+        run: |
+          python -m uvicorn main:app --app-dir Back-end --host 127.0.0.1 --port 3101 > "$EVIDENCE_DIR/backend.log" 2>&1 &
+          npm run start --prefix Frontend -- --hostname 127.0.0.1 --port 3100 > "$EVIDENCE_DIR/frontend.log" 2>&1 &
+          curl -fsS --retry 20 --retry-connrefused http://127.0.0.1:3101/api/health > /dev/null
+          curl -fsS --retry 20 --retry-connrefused http://127.0.0.1:3100/ > /dev/null
+      - name: ZAP Baseline no frontend e no backend
+        run: bash scripts/validacao/zap-baseline.sh "$EVIDENCE_DIR"
+      - name: Verificar CORS, entradas e cabeçalhos
+        if: success() || failure()
+        run: python scripts/validacao/auditar_web.py --output "$EVIDENCE_DIR"
+      - name: Verificar segredos no conteúdo da revisão
+        if: success() || failure()
+        run: |
+          code=0
+          docker run --rm --network none -v "$PWD:/repo:ro" -v "$PWD/$EVIDENCE_DIR:/reports" zricethezav/gitleaks:v8.28.0 \
+            dir /repo --redact=100 --no-banner --report-format json --report-path /reports/gitleaks.json || code=$?
+          printf '%s\n' "$code" > "$EVIDENCE_DIR/gitleaks.exit"
+          exit "$code"
+      - name: Resumir resultados
+        if: always()
+        run: python scripts/validacao/resumo_ci.py owasp-zap "$EVIDENCE_DIR"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: owasp-zap
+          path: ${{ env.EVIDENCE_DIR }}
+
+  acessibilidade:
+    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      EVIDENCE_DIR: evidencias-governanca/acessibilidade
+      BACKEND_URL: http://127.0.0.1:3101
+      STT_URL: http://127.0.0.1:3102
+      TTS_URL: http://127.0.0.1:3103
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: Frontend/package-lock.json
+      - name: Preparar navegador e frontend
+        run: |
+          mkdir -p "$EVIDENCE_DIR"
+          npm ci --prefix Frontend
+          npm install --prefix "$RUNNER_TEMP/qa-node" --no-audit --no-fund playwright@1.58.2 @axe-core/playwright@4.11.1
+          "$RUNNER_TEMP/qa-node/node_modules/.bin/playwright" install --with-deps chromium firefox webkit
+          npm run build --prefix Frontend
+      - name: Executar axe-core e Playwright
+        run: |
+          npm run start --prefix Frontend -- --hostname 127.0.0.1 --port 3100 > "$EVIDENCE_DIR/frontend.log" 2>&1 &
+          curl -fsS --retry 20 --retry-connrefused http://127.0.0.1:3100/ > /dev/null
+          NODE_PATH="$RUNNER_TEMP/qa-node/node_modules" node scripts/validacao/test-accessibility.cjs
+      - name: Regressões de gravação e síntese
+        if: success() || failure()
+        run: |
+          node --experimental-strip-types --test --test-reporter=junit \
+            Frontend/lib/{server-voice-input,progressive-transcription,voice-proxy,server-speech-output}.test.mjs \
+            > "$EVIDENCE_DIR/voice.xml"
+      - name: Resumir resultados
+        if: always()
+        run: python3 scripts/validacao/resumo_ci.py acessibilidade "$EVIDENCE_DIR"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acessibilidade
+          path: ${{ env.EVIDENCE_DIR }}
+
+  comparacao-agentes:
+    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      EVIDENCE_DIR: evidencias-governanca/agentes
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: mkdir -p "$EVIDENCE_DIR"
+      - run: python -m pip install -r Back-end/requirements.txt -r Dados-RAG/RAG/requirements-avaliacao.txt
+      - name: Verificar configuração de inferência
+        id: inference
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [[ -n "${GOOGLE_API_KEY}${GEMINI_API_KEY}" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Preparar recuperação documental
+        if: steps.inference.outputs.configured == 'true'
+        run: bash scripts/validacao/preparar-rag.sh "$EVIDENCE_DIR"
+      - name: Comparar seleção automática e padrões forçados
+        if: success() || failure()
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python scripts/validacao/avaliar_ia.py --suite agents --output "$EVIDENCE_DIR/report.json"
+      - name: Aplicar RAGAS às respostas do grafo
+        if: success() || failure()
+        env:
+          RAGAS_API_KEY: ${{ secrets.RAGAS_API_KEY }}
+          RAGAS_BASE_URL: ${{ vars.RAGAS_BASE_URL }}
+          RAGAS_JUDGE_MODEL: ${{ vars.RAGAS_JUDGE_MODEL }}
+        run: bash scripts/validacao/avaliar_ragas_pipeline.sh "$EVIDENCE_DIR"
+      - name: Resumir resultados
+        if: always()
+        run: python scripts/validacao/resumo_ci.py comparacao-agentes "$EVIDENCE_DIR"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: comparacao-agentes
+          path: |
+            ${{ env.EVIDENCE_DIR }}
+            !${{ env.EVIDENCE_DIR }}/ragas-input.jsonl
+
+  drift:
+    if: github.ref == 'refs/heads/validacao-governanca-ia-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      EVIDENCE_DIR: evidencias-governanca/drift
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: mkdir -p "$EVIDENCE_DIR"
+      - run: python -m pip install -r Back-end/requirements.txt pytest
+      - name: Validar cenários estáveis, alterações e reindexação descartável
+        shell: bash
+        env:
+          LOG_ENABLED: "true"
+        run: |
+          python -m pytest -vs observabilidade/test_drift.py observabilidade/test_observabilidade.py \
+            --junitxml="$EVIDENCE_DIR/drift.xml" | tee "$EVIDENCE_DIR/drift.log"
+      - name: Resumir resultados
+        if: always()
+        run: python scripts/validacao/resumo_ci.py drift "$EVIDENCE_DIR"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: drift
+          path: ${{ env.EVIDENCE_DIR }}

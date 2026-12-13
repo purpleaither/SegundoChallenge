@@ -6,6 +6,7 @@ import csv
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -186,8 +187,8 @@ async def evaluate(args: argparse.Namespace) -> None:
     ]
     results: list[dict[str, Any]] = []
     async with AsyncOpenAI(
-        api_key="ollama-local",
-        base_url=f"{rag.OLLAMA_URL}/v1",
+        api_key=os.getenv("RAGAS_API_KEY") or "ollama-local",
+        base_url=os.getenv("RAGAS_BASE_URL") or f"{rag.OLLAMA_URL}/v1",
         timeout=180,
     ) as client:
         judge = llm_factory(
@@ -244,8 +245,9 @@ async def evaluate(args: argparse.Namespace) -> None:
                         raise AttributeError("Método de avaliação não encontrado.")
 
                 except Exception as exc:
-                    row["erros"][name] = str(exc)
-                    print(f"  {name}: FALHOU ({exc})", flush=True)
+                    detail = type(exc).__name__ if os.getenv("RAGAS_REDACT_ERRORS") == "1" else str(exc)
+                    row["erros"][name] = detail
+                    print(f"  {name}: FALHOU ({detail})", flush=True)
                 else:
                     if not math.isfinite(score):
                         row["erros"][name] = "A métrica retornou uma nota não finita."

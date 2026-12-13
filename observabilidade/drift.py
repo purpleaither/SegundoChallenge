@@ -10,13 +10,17 @@ import argparse
 import hashlib
 import json
 import math
+import re
+import tempfile
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 
 MIN_SAMPLES = 30
 MAX_LATENCY_RATIO = 1.30
 MAX_RATE_DELTA_PP = 5.0
 MAX_PATTERN_TV = 0.20
+MAX_QUALITY_DROP = 0.10
+QUALITY_METRICS = ("context_precision", "context_recall", "faithfulness")
 
 
 def source_manifest(root: Path) -> dict[str, str]:
@@ -40,8 +44,11 @@ def _number(value):
 def compare_summaries(baseline: Mapping, current: Mapping, min_samples: int = MIN_SAMPLES) -> dict:
     alerts, insufficient = [], []
     a, b = baseline.get("kpis", {}), current.get("kpis", {})
-    def emit(metric, before, after, reason):
-        alerts.append({"metric": metric, "baseline": before, "current": after, "reason": reason})
+    if min_samples < 1:
+        raise ValueError("min_samples must be positive")
+
+    def emit(metric, before, after, reason, category="operacional"):
+        alerts.append({"metric": metric, "baseline": before, "current": after, "reason": reason, "category": category})
 
     def enough(count):
         return all(_number(x.get(count)) and x[count] >= min_samples for x in (a, b))
@@ -69,13 +76,27 @@ def compare_summaries(baseline: Mapping, current: Mapping, min_samples: int = MI
     def counts(summary):
         return {k: v.get("count", 0) for k, v in summary.get("pipeline", {}).get("by_pattern", {}).items()}
     x, y = counts(baseline), counts(current)
-    sx, sy = sum(x.values()), sum(y.values())
+    valid_counts = all(isinstance(count, int) and not isinstance(count, bool) and count >= 0
+                       for count in (*x.values(), *y.values()))
+    sx, sy = (sum(x.values()), sum(y.values())) if valid_counts else (0, 0)
     if min(sx, sy) < min_samples:
         insufficient.append("pattern_distribution")
     else:
         tv = 0.5 * sum(abs(x.get(k, 0) / sx - y.get(k, 0) / sy) for k in x.keys() | y.keys())
         if tv >= MAX_PATTERN_TV:
-            emit("pattern_distribution", x, y, "total_variation_distance")
+            emit("pattern_distribution", x, y, "total_variation_distance", "distribuicao")
+
+    before_quality, after_quality = (item.get("quality", {}) for item in (baseline, current))
+    before_protocol, after_protocol = (item.get("protocol") for item in (before_quality, after_quality))
+    for metric in QUALITY_METRICS:
+        before, after = (item.get(metric, {}) for item in (before_quality, after_quality))
+        x, y = before.get("score"), after.get("score")
+        comparable = before_protocol and before_protocol == after_protocol
+        enough_quality = all(_number(item.get("samples")) and item["samples"] >= min_samples for item in (before, after))
+        if not comparable or not enough_quality or not all(_number(score) and 0 <= score <= 1 for score in (x, y)):
+            insufficient.append(metric)
+        elif x - y >= MAX_QUALITY_DROP - 1e-9:
+            emit(metric, x, y, "score_drop", "qualidade")
     return {"status": "alert" if alerts else "insufficient_data" if insufficient else "stable",
             "alerts": alerts, "insufficient_data": insufficient, "min_samples": min_samples}
 
@@ -87,6 +108,46 @@ def compare_sources(baseline: Mapping[str, str], current: Mapping[str, str]) -> 
     return {"review_required": bool(added or removed or changed),
             "added": added, "removed": removed, "changed": changed}
 
+
+
+def version_manifest(sources: Mapping[str, str], models: Mapping[str, str]) -> dict:
+    serialized = json.dumps(dict(sources), sort_keys=True, separators=(",", ":")).encode()
+    return {"knowledge_base_sha256": hashlib.sha256(serialized).hexdigest(), "models": dict(sorted(models.items()))}
+
+
+def reindex_approved(
+    sources: Path,
+    baseline: Mapping[str, str],
+    approval: Mapping[str, str],
+    models: Mapping[str, str],
+    build_index: Callable[[Path], None],
+    evaluate_index: Callable[[Path], Mapping],
+) -> dict:
+    """Build and reevaluate a disposable index for the approved source snapshot.
+
+    The caller binds the builder and evaluator to the same local index path.
+    The index is discarded on exit, including failed builds and evaluations.
+    """
+    current = source_manifest(sources)
+    changes = compare_sources(baseline, current)
+    version = version_manifest(current, models)
+    digest = version["knowledge_base_sha256"]
+    if not changes["review_required"]:
+        raise ValueError("Nenhuma mudança documental para reindexar.")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,119}", approval.get("review_id", "")):
+        raise PermissionError("Informe a referência registrada da aprovação humana.")
+    if approval.get("knowledge_base_sha256") != digest:
+        raise PermissionError("A aprovação deve identificar a versão documental exata.")
+    with tempfile.TemporaryDirectory(prefix="guia-reindex-") as temporary:
+        index = Path(temporary) / "index"
+        build_index(index)
+        if source_manifest(sources) != current:
+            raise RuntimeError("Os documentos mudaram durante a reindexação.")
+        quality = dict(evaluate_index(index))
+        if source_manifest(sources) != current:
+            raise RuntimeError("Os documentos mudaram durante a reavaliação.")
+    return {"review_id": approval["review_id"], "version": version, "changes": changes,
+            "reevaluation": quality, "index_scope": "isolated_disposable"}
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -104,6 +165,8 @@ def main():
         result["sources"] = compare_sources(read(args.baseline_sources), read(args.current_sources))
         if result["sources"]["review_required"]:
             result["status"] = "alert"
+            result["alerts"].append({"metric": "source_manifest", "category": "documental",
+                                     "reason": "approved_review_required", **result["sources"]})
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(result, ensure_ascii=False, indent=2))
