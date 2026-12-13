@@ -13,7 +13,7 @@ def main():
     args = parser.parse_args()
     folder = args.directory
     lines = [f"## {args.suite}", ""]
-    for name in ("report.json", "results.json", "checks.json", "ragas-status.json"):
+    for name in ("report.json", "results.json", "checks.json", "ragas-status.json", "ragas-progress.json"):
         path = folder / name
         if not path.exists():
             continue
@@ -22,16 +22,25 @@ def main():
             if key in data:
                 lines.append(f"- {key} — {data[key]}")
         if "comparison" in data:
-            lines += ["", "| Padrão | N | Conclusão | P50 ms | P95 ms | Precisão documental | Recall documental | Tokens conhecidos | Chamadas | Revisões | Fallbacks |",
-                      "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+            lines += ["", "| Padrão | Avaliados | Tentativas | Conclusão | P50 ms | P95 ms | Precisão documental | Recall documental | Cobertura | Tokens conhecidos | Chamadas | Revisões | Fallbacks |",
+                      "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
             for pattern, row in data["comparison"].items():
-                keys = ("n", "completion_rate", "p50_ms", "p95_ms", "retrieval_precision",
-                        "retrieval_recall", "tokens_known", "llm_calls", "reflexion_iterations", "fallback_events")
+                keys = ("n", "attempted", "completion_rate", "p50_ms", "p95_ms", "retrieval_precision",
+                        "retrieval_recall", "answer_benefit_coverage", "tokens_known", "llm_calls",
+                        "reflexion_iterations", "fallback_events")
                 lines.append("| " + " | ".join([pattern, *(str(row.get(key, "—")) for key in keys)]) + " |")
             lines += ["", "**Matriz de confusão** · linhas esperadas, colunas previstas", "",
                       "| Esperado | Padrão | ReWOO | Reflexion | Outro |", "|---|---:|---:|---:|---:|"]
             for pattern, row in data["confusion_matrix"].items():
                 lines.append("| " + " | ".join([pattern, *(str(count) for count in row.values())]) + " |")
+        if name == "ragas-progress.json":
+            lines += ["", f"**RAGAS** · {data['samples_available']} amostras disponíveis, juiz {data['judge']}",
+                      "", "| Métrica | Média | Avaliadas | Erros |", "|---|---:|---:|---:|"]
+            for metric, row in data["metrics"].items():
+                mean = "—" if row["mean"] is None else f"{row['mean']:.4f}"
+                lines.append(f"| {metric} | {mean} | {row['evaluated']} | {row['errors']} |")
+            if data["http_errors"]:
+                lines.append(f"\nErros HTTP do juiz — {data['http_errors']}")
         lines.append("")
     for path in sorted(folder.glob("*.xml")):
         root = ET.parse(path).getroot()

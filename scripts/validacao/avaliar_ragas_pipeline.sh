@@ -30,8 +30,8 @@ if [[ -z "${RAGAS_API_KEY:-}" ]]; then
   judge=guia-ragas-judge
 fi
 set +e
-RAGAS_REDACT_ERRORS=1 python Dados-RAG/RAG/avaliar_ragas.py avaliar \
-  --amostras "$samples" --saida "$scratch" --juiz "$judge"
+RAGAS_REDACT_ERRORS=1 timeout --kill-after=10s 48m python Dados-RAG/RAG/avaliar_ragas.py avaliar \
+  --amostras "$samples" --saida "$scratch" --juiz "$judge" --progresso "$output/ragas-progress.json"
 status=$?
 set -e
 if (( status != 0 )) && [[ -z "${RAGAS_API_KEY:-}" ]]; then
@@ -39,7 +39,11 @@ if (( status != 0 )) && [[ -z "${RAGAS_API_KEY:-}" ]]; then
   docker logs --tail 120 guia-qa-ollama > "$output/judge-runtime.log" 2>&1 || true
 fi
 if [[ ! -f "$scratch/resumo.json" ]]; then
-  printf '{"status":"not_run","reason":"O avaliador RAGAS terminou sem resumo."}\n' > "$output/ragas-status.json"
+  if (( status == 124 || status == 137 )); then
+    printf '{"status":"incomplete","reason":"O juiz atingiu o limite de tempo. Consulte ragas-progress.json."}\n' > "$output/ragas-status.json"
+  else
+    printf '{"status":"incomplete","reason":"O avaliador RAGAS terminou sem resumo final. Consulte ragas-progress.json."}\n' > "$output/ragas-status.json"
+  fi
   exit 2
 fi
 cp "$scratch/resumo.json" "$output/ragas-summary.json"

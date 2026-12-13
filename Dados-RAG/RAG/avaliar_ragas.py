@@ -177,6 +177,7 @@ class JudgeRequestSchedule:
     def __init__(self, interval: float) -> None:
         self.interval = interval
         self.next_request_at = 0.0
+        self.http_errors: dict[int, int] = {}
 
     async def before_request(self, _request) -> None:
         loop = asyncio.get_running_loop()
@@ -188,6 +189,7 @@ class JudgeRequestSchedule:
 
     async def after_response(self, response) -> None:
         if response.is_error:
+            self.http_errors[response.status_code] = self.http_errors.get(response.status_code, 0) + 1
             print(f"  Juiz retornou HTTP {response.status_code}.", flush=True)
         if response.status_code != 429:
             return
@@ -215,6 +217,7 @@ async def evaluate(args: argparse.Namespace) -> None:
         from openai import AsyncOpenAI
         from pydantic import BaseModel
         from ragas import SingleTurnSample
+        from ragas.cache import CacheInterface
         from ragas.llms import llm_factory
         from ragas.metrics.collections import (
             ContextPrecision,
@@ -241,6 +244,52 @@ async def evaluate(args: argparse.Namespace) -> None:
     gemini = urlsplit(base_url).hostname == "generativelanguage.googleapis.com"
     local = not os.getenv("RAGAS_BASE_URL") and not os.getenv("RAGAS_API_KEY")
     schedule = JudgeRequestSchedule(interval=7.0 if gemini else 0.0)
+    progress_path = getattr(args, "progresso", None)
+
+    class EvaluationCache(CacheInterface):
+        """Mantém em memória apenas as respostas estruturadas desta avaliação."""
+
+        def __init__(self):
+            self.responses = {}
+
+        def get(self, key):
+            return self.responses[key]
+
+        def set(self, key, value):
+            self.responses[key] = value
+
+        def has_key(self, key):
+            return key in self.responses
+
+    def checkpoint(status="running"):
+        if not progress_path:
+            return
+
+        def scores(matched):
+            aggregation = {}
+            for name in metric_names:
+                values = [row[name] for row in matched if row[name] is not None]
+                aggregation[name] = {
+                    "mean": sum(values) / len(values) if values else None,
+                    "evaluated": len(values),
+                    "errors": sum(name in row["erros"] for row in matched),
+                }
+            return aggregation
+
+        snapshot = {
+            "status": status, "judge": args.juiz, "samples_available": len(results),
+            "samples_expected": len(samples), "metrics": scores(results),
+            "http_errors": schedule.http_errors,
+            "by_pattern": {
+                pattern: scores([row for row in results if row["id"].endswith("-" + pattern)])
+                for pattern in ("auto", "padrao", "rewoo", "reflexion")
+            },
+        }
+        temporary = progress_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(progress_path)
+
+    checkpoint()
     async with AsyncOpenAI(
         api_key=os.getenv("RAGAS_API_KEY") or "ollama-local",
         base_url=base_url,
@@ -257,6 +306,7 @@ async def evaluate(args: argparse.Namespace) -> None:
             temperature=0,
             max_tokens=args.max_tokens,
             mode=Mode.JSON_SCHEMA if local else None,
+            cache=EvaluationCache() if progress_path else None,
         )
 
         class JudgeProbe(BaseModel):
@@ -268,6 +318,7 @@ async def evaluate(args: argparse.Namespace) -> None:
                 if not probe.ready:
                     raise ValueError("Resposta inesperada do juiz.")
         except Exception as exc:
+            checkpoint(status="judge_unavailable")
             raise RuntimeError(f"Juiz indisponível ou incompatível com saída estruturada ({type(exc).__name__}).") from None
 
         metrics = {
@@ -277,17 +328,20 @@ async def evaluate(args: argparse.Namespace) -> None:
             "context_recall": ContextRecall(llm=judge),
         }
         for sample in samples:
-            print(f"Avaliando {sample['id']}...", flush=True)
-            row = dict(sample, modelo_juiz=args.juiz, erros={})
+            row = dict(sample, modelo_juiz=args.juiz, erros={}, max_tokens_por_metrica={})
             row.update({name: None for name in metric_names})
-            row["max_tokens_por_metrica"] = {}
-            for name, metric in metrics.items():
+            results.append(row)
+        checkpoint()
+        # Meça fidelidade em todos os casos antes de gastar o orçamento nas outras métricas.
+        for name, metric in metrics.items():
+            for sample, row in zip(samples, results, strict=True):
                 if not sample["escopo"]:
                     continue
                 if name in {"context_precision", "context_recall"} and not (
                     sample.get("reference") or ""
                 ).strip():
                     continue
+                print(f"Avaliando {sample['id']} ({name})...", flush=True)
                 inputs = metric_inputs(
                     name,
                     sample["user_input"],
@@ -325,9 +379,9 @@ async def evaluate(args: argparse.Namespace) -> None:
                     else:
                         row[name] = score
                         print(f"  {name}: {score:.4f}", flush=True)
-            results.append(row)
-            write_jsonl(args.saida / "resultados.jsonl", results)
+                checkpoint()
 
+    write_jsonl(args.saida / "resultados.jsonl", results)
     summary = {"modelo_juiz": args.juiz, "amostras": len(results), "metricas": {}}
     for name in metric_names:
         scores = [row[name] for row in results if row[name] is not None]
@@ -375,6 +429,7 @@ async def evaluate(args: argparse.Namespace) -> None:
         writer.writeheader()
         writer.writerows(results)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    checkpoint(status="metrics_failed" if any(row["erros"] for row in results) else "finished")
     if any(row["erros"] for row in results):
         raise RuntimeError(f"Há métricas com falha. Consulte {args.saida / 'resultados.jsonl'}.")
 
@@ -391,6 +446,7 @@ def main() -> int:
     parser.add_argument("--casos", type=Path, default=EVALUATION_DIR / "casos.jsonl")
     parser.add_argument("--amostras", type=Path, default=EVALUATION_DIR / "amostras.jsonl")
     parser.add_argument("--saida", type=Path, default=EVALUATION_DIR / "resultados")
+    parser.add_argument("--progresso", type=Path, help="JSON com contagens e notas parciais da avaliação")
     parser.add_argument(
         "--juiz",
         default=rag.OLLAMA_EVALUATION_MODEL,

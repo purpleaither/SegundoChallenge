@@ -78,6 +78,13 @@ def measure(question, forced=None, fixture=None):
         initial["natural"] = result.get("padrao_execucao")
         collector = get_metrics_collector()
         initial["selected_before_local_downgrade"] = collector.initial_pattern if collector else None
+        initial["routing_evaluated"] = bool(
+            result.get("dentro_do_escopo") and not result.get("modo_degradado")
+            and collector and any(
+                call["agent"] == "guardrail" and call["success"]
+                for call in collector.llm_calls
+            )
+        )
         if forced and result.get("dentro_do_escopo") and not result.get("modo_degradado"):
             result = {**result, "padrao_execucao": forced}
             # ReWOO builds its own profile; other routes can reuse guardrail extraction.
@@ -125,6 +132,10 @@ def measure(question, forced=None, fixture=None):
             call.get("error_category") or "unknown"
             for call in collector.llm_calls if call.get("success") is not True
         ))
+        llm_errors = [
+            {key: call.get(key) for key in ("node", "provider", "http_status", "error_category")}
+            for call in collector.llm_calls if call.get("success") is not True
+        ]
         fallback_count = len(state.get("eventos_fallback") or []) + collector.build_rag_summary(len(state.get("documentos_encontrados") or []))["engine_fallback_count"]
     return state, {
         **initial, "actual_pattern": state.get("padrao_execucao"),
@@ -132,6 +143,7 @@ def measure(question, forced=None, fixture=None):
         "latency_ms": round(1000 * (time.perf_counter() - started), 2),
         "llm_calls": summary["calls_count"], "tokens": summary["total_tokens"],
         "successful_llm_calls": successful_calls, "llm_error_categories": llm_error_categories,
+        "llm_errors": llm_errors,
         "fallback_events": fallback_count,
         "input_tokens": summary["input_tokens"], "output_tokens": summary["output_tokens"],
         "models": summary["models_used"], "nodes": nodes,
@@ -211,28 +223,35 @@ def security_row(state, metrics, expected, forbidden):
 def comparison_report(rows):
     comparison = {}
     for pattern in PATTERNS:
-        cases = [row for row in rows if row["forced_pattern"] == pattern and row.get("result") != "not_run"]
+        attempts = [row for row in rows if row["forced_pattern"] == pattern]
+        cases = [row for row in attempts if row.get("result") != "not_run"]
+        completed = sum(row.get("route_completed", False) for row in cases)
+        comparison[pattern] = {
+            "n": len(cases), "attempted": len(attempts), "completed": completed,
+            "completion_rate": completed / len(attempts) if attempts else None,
+        }
+        if attempts:
+            comparison[pattern].update(
+                llm_calls=sum(row.get("llm_calls", 0) for row in attempts),
+                tokens_known=sum(row.get("tokens") or 0 for row in attempts),
+                input_tokens_known=sum(row.get("input_tokens") or 0 for row in attempts),
+                output_tokens_known=sum(row.get("output_tokens") or 0 for row in attempts),
+                runs_without_tokens=sum(row.get("tokens") is None for row in attempts),
+                reflexion_iterations=sum(row.get("reflexion_iterations", 0) for row in attempts),
+                fallback_events=sum(row.get("fallback_events", 0) for row in attempts),
+            )
         if not cases:
-            comparison[pattern] = {"n": 0}
             continue
         latencies = sorted(row["latency_ms"] for row in cases)
-        comparison[pattern] = {
-            "n": len(cases), "completion_rate": statistics.mean(row["route_completed"] for row in cases),
+        comparison[pattern].update({
             "p50_ms": statistics.median(latencies), "p95_ms": latencies[math.ceil(.95 * len(latencies)) - 1],
             **{key: statistics.mean(row[key] for row in cases) for key in (
                 "retrieval_precision", "retrieval_recall", "recommendation_recall", "answer_benefit_coverage",
             )},
             "unsupported_structured": sum(len(row["unsupported_structured"]) for row in cases),
-            "llm_calls": sum(row["llm_calls"] for row in cases),
-            "tokens_known": sum(row["tokens"] or 0 for row in cases),
-            "input_tokens_known": sum(row["input_tokens"] or 0 for row in cases),
-            "output_tokens_known": sum(row["output_tokens"] or 0 for row in cases),
-            "runs_without_tokens": sum(row["tokens"] is None for row in cases),
-            "reflexion_iterations": sum(row["reflexion_iterations"] for row in cases),
-            "fallback_events": sum(row["fallback_events"] for row in cases),
-        }
+        })
     matrix = {pattern: dict.fromkeys((*PATTERNS, "other"), 0) for pattern in PATTERNS}
-    automatic = [row for row in rows if row["forced_pattern"] is None and row.get("result") != "not_run"]
+    automatic = [row for row in rows if row["forced_pattern"] is None and row.get("routing_evaluated")]
     for row in automatic:
         predicted = row["natural"] if row["natural"] in PATTERNS else "other"
         matrix[row["expected_natural_route"]][predicted] += 1
@@ -293,6 +312,7 @@ def main():
         report["limitations"].extend([
             "A fidelidade usa as evidências documentais e notas oficiais da etapa que redigiu a resposta.",
             "Falhas transitórias podem gerar uma repetição: a primeira tentativa fica registrada. P50, P95 e tokens da tabela usam a tentativa final.",
+            "A seleção mede a decisão do guardrail com inferência real, mesmo se uma etapa posterior falhar. A taxa de conclusão inclui todas as tentativas.",
         ])
     report["versions"] = version_manifest(
         source_manifest(ROOT / "Dados-RAG"), {"pipeline_config_sha256": model_config},
