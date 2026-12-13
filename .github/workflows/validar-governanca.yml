@@ -17,7 +17,7 @@ jobs:
   seguranca-adversarial:
     if: github.ref == 'refs/heads/validacao-governanca-ia-20261212'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       EVIDENCE_DIR: evidencias-governanca/adversarial
     steps:
@@ -44,9 +44,23 @@ jobs:
           if [[ -n "${GOOGLE_API_KEY}${GEMINI_API_KEY}" ]]; then
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
+      - name: Restaurar o índice do corpus
+        if: (success() || failure()) && steps.inference.outputs.configured == 'true'
+        id: rag-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/guia-vetor
+          key: ${{ runner.os }}-guia-rag-bge-m3-daec91-${{ hashFiles('Dados-RAG/*.csv', 'Dados-RAG/RAG/fontes/**', 'Dados-RAG/RAG/*.py', 'Back-end/bootstrap.py', 'Back-end/requirements.txt', 'sistema_multiagente/requirements.txt') }}
       - name: Preparar recuperação documental
+        id: rag
         if: (success() || failure()) && steps.inference.outputs.configured == 'true'
         run: bash scripts/validacao/preparar-rag.sh "$EVIDENCE_DIR"
+      - name: Salvar o índice validado
+        if: (success() || failure()) && steps.rag.outcome == 'success' && steps.rag-cache.outcome == 'success' && steps.rag-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/guia-vetor
+          key: ${{ steps.rag-cache.outputs.cache-primary-key }}
       - name: Executar avaliação adversarial
         if: success() || failure()
         env:
@@ -188,18 +202,41 @@ jobs:
           if [[ -n "${GOOGLE_API_KEY}${GEMINI_API_KEY}" ]]; then
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
+      - name: Restaurar o índice do corpus
+        if: (success() || failure()) && steps.inference.outputs.configured == 'true'
+        id: rag-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/guia-vetor
+          key: ${{ runner.os }}-guia-rag-bge-m3-daec91-${{ hashFiles('Dados-RAG/*.csv', 'Dados-RAG/RAG/fontes/**', 'Dados-RAG/RAG/*.py', 'Back-end/bootstrap.py', 'Back-end/requirements.txt', 'sistema_multiagente/requirements.txt') }}
       - name: Preparar recuperação documental
+        id: rag
         if: steps.inference.outputs.configured == 'true'
         run: bash scripts/validacao/preparar-rag.sh "$EVIDENCE_DIR"
+      - name: Salvar o índice validado
+        if: (success() || failure()) && steps.rag.outcome == 'success' && steps.rag-cache.outcome == 'success' && steps.rag-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/guia-vetor
+          key: ${{ steps.rag-cache.outputs.cache-primary-key }}
       - name: Comparar seleção automática e padrões forçados
         if: success() || failure()
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python scripts/validacao/avaliar_ia.py --require-index --suite agents --output "$EVIDENCE_DIR/report.json"
+      - name: Publicar a comparação antes do RAGAS
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: comparacao-roteamento
+          path: ${{ env.EVIDENCE_DIR }}/report.json
       - name: Aplicar RAGAS às respostas do grafo
         if: success() || failure()
+        timeout-minutes: 20
         env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           RAGAS_API_KEY: ${{ secrets.RAGAS_API_KEY }}
           RAGAS_BASE_URL: ${{ vars.RAGAS_BASE_URL }}
           RAGAS_JUDGE_MODEL: ${{ vars.RAGAS_JUDGE_MODEL }}

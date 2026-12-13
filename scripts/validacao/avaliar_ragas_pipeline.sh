@@ -8,7 +8,13 @@ if [[ ! -s "$samples" ]]; then
 fi
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"; rm -f "$samples"' EXIT
-judge=${RAGAS_JUDGE_MODEL:-qwen2.5:3b}
+if [[ -z "${RAGAS_API_KEY:-}" && -n "${GEMINI_API_KEY:-${GOOGLE_API_KEY:-}}" ]]; then
+  export RAGAS_API_KEY="${GEMINI_API_KEY:-$GOOGLE_API_KEY}"
+  export RAGAS_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+  judge=${RAGAS_JUDGE_MODEL:-gemini-3.5-flash-lite}
+else
+  judge=${RAGAS_JUDGE_MODEL:-qwen2.5:3b}
+fi
 if [[ -z "${RAGAS_API_KEY:-}" ]]; then
   docker exec guia-qa-ollama ollama pull "$judge"
   curl -fsS "${OLLAMA_URL:?}/api/tags" | jq -er --arg model "$judge" \

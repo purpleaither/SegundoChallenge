@@ -371,6 +371,24 @@ class RespostaDuplaBeneficiosEAjudaTests(unittest.TestCase):
         self.assertIn("Bolsa Família", estado["resposta_beneficios"])
         self.assertIn("188", estado["mensagem_apoio"])
 
+    def test_pedido_amplo_com_tres_facetas_usa_rewoo(self) -> None:
+        separadas = "Estou desempregada, preciso comprar botijão de gás e pagar a conta de luz."
+        cenarios = (
+            (f"{separadas} Quais benefícios devo conhecer?", "padrao", "rewoo"),
+            (f"{separadas} Como funciona a Tarifa Social?", "padrao", "padrao"),
+            (f"{separadas} Quais benefícios podem ser acumulados com o BPC?", "reflexion", "reflexion"),
+        )
+        for pergunta, sugerido, esperado in cenarios:
+            with self.subTest(padrao=esperado):
+                classificacao = ValidacaoEscopo(
+                    eh_valido=True,
+                    motivo="Pedido informativo.",
+                    padrao_execucao=sugerido,
+                )
+                with patch.object(agents, "invocar_estruturado", return_value=(classificacao, "gemini-3.5-flash-lite")):
+                    resultado = agents.agente_guardrail(graph.estado_inicial(pergunta))
+                self.assertEqual(resultado["padrao_execucao"], esperado)
+
     def test_rotear_pos_guardrail_usa_extrator_quando_perfil_ausente_e_atalho_quando_presente(self) -> None:
         base = {
             **graph.estado_inicial("Estou desempregada com 2 filhos"),

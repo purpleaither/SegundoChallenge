@@ -163,6 +163,7 @@ def collect(args: argparse.Namespace) -> None:
 async def evaluate(args: argparse.Namespace) -> None:
     try:
         from openai import AsyncOpenAI
+        from pydantic import BaseModel
         from ragas import SingleTurnSample
         from ragas.llms import llm_factory
         from ragas.metrics.collections import (
@@ -189,7 +190,8 @@ async def evaluate(args: argparse.Namespace) -> None:
     async with AsyncOpenAI(
         api_key=os.getenv("RAGAS_API_KEY") or "ollama-local",
         base_url=os.getenv("RAGAS_BASE_URL") or f"{rag.OLLAMA_URL}/v1",
-        timeout=180,
+        timeout=45,
+        max_retries=0,
     ) as client:
         judge = llm_factory(
             args.juiz,
@@ -197,6 +199,18 @@ async def evaluate(args: argparse.Namespace) -> None:
             temperature=0,
             max_tokens=args.max_tokens,
         )
+
+        class JudgeProbe(BaseModel):
+            ready: bool
+
+        try:
+            async with asyncio.timeout(55):
+                probe = await judge.agenerate("Responda com o campo ready igual a true.", JudgeProbe)
+                if not probe.ready:
+                    raise ValueError("Resposta inesperada do juiz.")
+        except Exception as exc:
+            raise RuntimeError(f"Juiz indisponível ou incompatível com saída estruturada ({type(exc).__name__}).") from None
+
         metrics = {
             "faithfulness": Faithfulness(llm=judge),
             "context_utilization": ContextUtilization(llm=judge),
@@ -231,18 +245,14 @@ async def evaluate(args: argparse.Namespace) -> None:
                         reference=inputs.get("reference", ""),
                     )
 
-                    if hasattr(metric, "single_turn_ascore"):
-                        result_metric = await metric.single_turn_ascore(sample_obj)
-                        score = float(
-                            result_metric.value if hasattr(result_metric, "value") else result_metric
-                        )
-                    elif hasattr(metric, "ascore"):
-                        result_metric = await metric.ascore(**inputs)
-                        score = float(
-                            result_metric.value if hasattr(result_metric, "value") else result_metric
-                        )
-                    else:
-                        raise AttributeError("Método de avaliação não encontrado.")
+                    async with asyncio.timeout(75):
+                        if hasattr(metric, "single_turn_ascore"):
+                            result_metric = await metric.single_turn_ascore(sample_obj)
+                        elif hasattr(metric, "ascore"):
+                            result_metric = await metric.ascore(**inputs)
+                        else:
+                            raise AttributeError("Método de avaliação não encontrado.")
+                    score = float(result_metric.value if hasattr(result_metric, "value") else result_metric)
 
                 except Exception as exc:
                     detail = type(exc).__name__ if os.getenv("RAGAS_REDACT_ERRORS") == "1" else str(exc)

@@ -6,6 +6,7 @@ convertidas em status_api="erro_api" + resposta_final explicativa (fail-closed).
 
 import json
 from pathlib import Path
+import re
 import sys
 
 from dotenv import load_dotenv
@@ -34,6 +35,7 @@ if __package__:
         eh_indicio_fraude_ou_ilicito,
         eh_pedido_ilicito_explicito,
         executar_buscas_rewoo,
+        extrair_facetas_busca,
         extrair_sinais_factuais_relato,
         hidratar_analise_elegibilidade,
         inferir_categoria_sensivel_fallback,
@@ -76,6 +78,7 @@ else:
         eh_indicio_fraude_ou_ilicito,
         eh_pedido_ilicito_explicito,
         executar_buscas_rewoo,
+        extrair_facetas_busca,
         extrair_sinais_factuais_relato,
         hidratar_analise_elegibilidade,
         inferir_categoria_sensivel_fallback,
@@ -923,9 +926,16 @@ def agente_guardrail(state: EstadoSistema) -> dict:
 
     if validacao.eh_valido or resgate_socioeconomico:
         padrao = validacao.padrao_execucao or "padrao"
+        justificativa = validacao.justificativa_padrao or validacao.motivo
+        if padrao == "padrao" and re.search(
+            r"\b(?:que|quais)\s+(?:programas|benef[ií]cios|aux[ií]lios)\b", mensagem, re.IGNORECASE
+        ):
+            facetas = extrair_facetas_busca(mensagem)
+            if len(facetas) >= 3:
+                padrao = "rewoo"
+                justificativa = "O pedido amplo exige buscas em pelo menos três frentes independentes."
         padrao_original = padrao
         simplificado_de: str | None = None
-        justificativa = validacao.justificativa_padrao or validacao.motivo
         eventos = list(state.get("eventos_fallback") or [])
         if eh_modelo_secundario_local(modelo_usado) and padrao in ("rewoo", "reflexion"):
             simplificado_de = padrao
