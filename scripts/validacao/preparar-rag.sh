@@ -6,7 +6,9 @@ export VECTOR_DB_PATH="${RUNNER_TEMP:?}/guia-vetor"
 export CHROMA_LOCAL_PATH="$RUNNER_TEMP/guia-vetor-fallback"
 export OLLAMA_URL=http://127.0.0.1:11434
 export OLLAMA_EMBEDDING_MODEL=bge-m3
-docker run -d --name guia-qa-ollama -p 127.0.0.1:11434:11434 ollama/ollama:0.32.0 >/dev/null
+docker run -d --name guia-qa-ollama -p 127.0.0.1:11434:11434 \
+  -e OLLAMA_NUM_PARALLEL=1 -e OLLAMA_MAX_LOADED_MODELS=1 -e OLLAMA_NO_CLOUD=1 \
+  ollama/ollama:0.32.0 >/dev/null
 for attempt in {1..40}; do
   if curl -fsS "$OLLAMA_URL/api/tags" >/dev/null 2>&1; then break; fi
   sleep 1

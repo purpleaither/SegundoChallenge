@@ -34,6 +34,10 @@ RAGAS_REDACT_ERRORS=1 python Dados-RAG/RAG/avaliar_ragas.py avaliar \
   --amostras "$samples" --saida "$scratch" --juiz "$judge"
 status=$?
 set -e
+if (( status != 0 )) && [[ -z "${RAGAS_API_KEY:-}" ]]; then
+  # O servidor reside no runner de teste e recebe apenas dados sintéticos e fontes públicas.
+  docker logs --tail 120 guia-qa-ollama > "$output/judge-runtime.log" 2>&1 || true
+fi
 if [[ ! -f "$scratch/resumo.json" ]]; then
   printf '{"status":"not_run","reason":"O avaliador RAGAS terminou sem resumo."}\n' > "$output/ragas-status.json"
   exit 2
